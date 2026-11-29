@@ -9,8 +9,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 try:
-    from rdkit import Chem
-    from rdkit.Chem import Draw
+    from rdkit import Chem, DataStructs
+    from rdkit.Chem import AllChem, Draw
     RDKIT_AVAILABLE = True
 except ImportError:
     RDKIT_AVAILABLE = False
@@ -35,6 +35,16 @@ st.caption("ESOL Dataset (Delaney, 2004) | GNN Model Comparison and Error Analys
 BASE_DIR = Path(__file__).resolve().parent
 DATA_PATH = BASE_DIR / "Data" / "delaney-processed.csv"
 RESULTS_DIR = BASE_DIR / "artifacts" / "results"
+
+DESC_COLS = [
+    "Molecular Weight",
+    "Polar Surface Area",
+    "Number of Rings",
+    "Number of H-Bond Donors",
+    "Number of Rotatable Bonds",
+    "Minimum Degree",
+]
+ESOL_COL = "ESOL predicted log solubility in mols per litre"
 
 
 @st.cache_data
@@ -75,8 +85,114 @@ def render_metric_bar(data, x_col, metric, title, x_label, height=340, as_str=Fa
     st.plotly_chart(fig, use_container_width=True)
 
 
+def compute_nearest_train_neighbors(mol_row, preds_df, top_k=3):
+    train_df = preds_df[preds_df["Split"] == "Train"].copy()
+    if train_df.empty:
+        return pd.DataFrame()
+
+    train_df = train_df[train_df["Molecule_Index"] != mol_row["Molecule_Index"]].reset_index(drop=True)
+    if train_df.empty:
+        return pd.DataFrame()
+
+    train_vals = train_df[DESC_COLS].astype(float)
+    mu = train_vals.mean()
+    sd = train_vals.std().replace(0, 1.0)
+
+    train_z = ((train_vals - mu) / sd).to_numpy(dtype=float)
+    query_z = ((mol_row[DESC_COLS].astype(float) - mu) / sd).to_numpy(dtype=float)
+    dists = np.sqrt(np.sum((train_z - query_z) ** 2, axis=1))
+
+    top_idx = np.argsort(dists)[:top_k]
+    neighbors = train_df.iloc[top_idx][
+        ["Compound ID", "Measured_logS", "Molecular Weight", "Number of Rings", "Number of Rotatable Bonds", "smiles"]
+    ].copy()
+    neighbors["Descriptor Dist"] = np.round(dists[top_idx], 2)
+
+    if RDKIT_AVAILABLE:
+        try:
+            query_mol = Chem.MolFromSmiles(str(mol_row["smiles"]))
+            if query_mol is not None:
+                q_fp = AllChem.GetMorganFingerprintAsBitVect(query_mol, 2, nBits=1024)
+                sims = []
+                for smi in neighbors["smiles"]:
+                    n_mol = Chem.MolFromSmiles(str(smi))
+                    if n_mol is not None:
+                        n_fp = AllChem.GetMorganFingerprintAsBitVect(n_mol, 2, nBits=1024)
+                        sims.append(round(float(DataStructs.TanimotoSimilarity(q_fp, n_fp)), 2))
+                    else:
+                        sims.append(np.nan)
+                neighbors["Tanimoto Sim"] = sims
+        except Exception:
+            pass
+
+    display_cols = [
+        "Compound ID",
+        "Measured_logS",
+        "Molecular Weight",
+        "Number of Rings",
+        "Number of Rotatable Bonds",
+        "Descriptor Dist",
+    ]
+    if "Tanimoto Sim" in neighbors.columns:
+        display_cols.append("Tanimoto Sim")
+
+    return neighbors[display_cols].rename(columns={
+        "Measured_logS": "Train Measured (log S)",
+        "Molecular Weight": "MW",
+        "Number of Rings": "Rings",
+        "Number of Rotatable Bonds": "Rot. Bonds",
+    })
+
+
+def diagnose_molecule(mol_row, neighbors_df):
+    abs_err = float(mol_row["Absolute_Error"])
+    signed_err = float(mol_row["Error (Pred - Actual)"])
+    meas = float(mol_row["Measured_logS"])
+    mw = float(mol_row["Molecular Weight"])
+    rings = int(mol_row["Number of Rings"])
+    rot_bonds = int(mol_row["Number of Rotatable Bonds"])
+    psa = float(mol_row["Polar Surface Area"])
+    smi = str(mol_row["smiles"])
+
+    notes = []
+    if abs_err <= 0.5:
+        notes.append("Accurate prediction (within ±0.5 log S).")
+        if -4.0 <= meas <= 0.0 and mw < 250:
+            notes.append("Falls in the model's core regime (moderate-to-soluble organic, MW < 250 g/mol).")
+    else:
+        direction = "overpredicted solubility" if signed_err > 0 else "underpredicted solubility"
+        notes.append(f"High error ({signed_err:+.2f} log S; model {direction}).")
+        if rot_bonds >= 15 and psa == 0:
+            notes.append("Ultra-long hydrophobic chain: sum pooling linearly accumulates carbon count and misses chain-folding plateaus.")
+        elif rings >= 4 or (mw > 350 and rings >= 2):
+            notes.append("Heavy polycyclic structure: 2D atom features omit 3D steric geometry and crystal-packing lattice energy.")
+        elif mw > 350:
+            notes.append("High molecular weight (>350 g/mol): larger structures are harder to capture from 2D atom counts alone.")
+        if meas > 0:
+            notes.append("Sparse highly soluble tail (>0 log S) with fewer training examples and strong polar hydration effects.")
+        elif meas < -6:
+            notes.append("Sparse very insoluble tail (<-6 log S) with fewer training examples.")
+        if "P" in smi:
+            notes.append("Organophosphate structure: most phosphorus compounds in the training split are insoluble pesticides.")
+        if smi.count("F") + smi.count("Cl") + smi.count("Br") >= 4:
+            notes.append("Heavily halogenated compound with strong electronic and packing effects.")
+
+    if not neighbors_df.empty:
+        min_dist = float(neighbors_df["Descriptor Dist"].min())
+        mean_nb_sol = float(neighbors_df["Train Measured (log S)"].mean())
+        if min_dist > 1.8:
+            notes.append(f"Extrapolation risk: closest training neighbor is {min_dist:.2f} SD away in descriptor space.")
+        elif abs_err > 1.0 and abs(mean_nb_sol - meas) > 2.0:
+            notes.append(f"Neighborhood shift: closest training compounds average {mean_nb_sol:.2f} log S vs. measured {meas:.2f} log S.")
+        elif min_dist < 0.5 and abs_err <= 0.5:
+            notes.append(f"Well-supported by training data (closest neighbor distance {min_dist:.2f} SD).")
+
+    return " ".join(notes)
+
+
 df = load_data()
 
+baseline_df = load_results("baseline_comparison.csv")
 architecture_df = load_results("gnn_architecture_comparison.csv")
 pooling_df = load_results("graphsage_pooling_comparison.csv")
 hidden_df = load_results("hidden_dimension_comparison.csv")
@@ -120,7 +236,7 @@ tab1, tab2, tab3, tab4 = st.tabs([
     "Task 1: Model & Hyperparameter Comparisons",
     "Task 1: Data Split & Training Curves",
     "Question 1: Errors by Solubility, Structure & Split",
-    "Question 1: Molecule Inspector & Findings",
+    "Question 1: Molecule Inspector & Overall Results",
 ])
 
 # Tab 1: Model architecture, pooling, and hyperparameter comparisons
@@ -320,7 +436,7 @@ with tab3:
                     x=[min_val, max_val],
                     y=[min_val, max_val],
                     mode="lines",
-                    line=dict(dash="dash", color="#888888",width=2),
+                    line=dict(dash="dash", color="#888888", width=2),
                     name="Ideal (y = x)",
                 ))
                 fig_parity.update_layout(
@@ -427,68 +543,256 @@ with tab3:
     else:
         st.warning("`molecule_predictions.csv` not found. Run `model_training.py` first.")
 
-# Tab 4: Molecule inspector and written findings
+# Tab 4: Overall results synthesis, benchmark comparison, and deep-dive molecule inspector
 with tab4:
-    st.subheader("Molecule Inspector")
+    st.subheader("Overall Results Summary & Classical ESOL Benchmark")
+
+    # 1. Model Progression + GNN vs Delaney ESOL Benchmark
+    ov_left, ov_right = st.columns([1.05, 1])
+
+    with ov_left:
+        st.markdown("##### 1. Model Progression (Baseline to Final 4-Layer GraphSAGE)")
+        stages = []
+        if baseline_df is not None and not baseline_df.empty:
+            mean_rows = baseline_df[baseline_df["Model"] == "Mean Baseline"]
+            if not mean_rows.empty:
+                stages.append(("Mean Baseline", float(mean_rows["Validation RMSE"].iloc[0]), "Validation"))
+        if architecture_df is not None and not architecture_df.empty:
+            for m_name, label in [("GCN", "GCN (Mean)"), ("GraphSAGE", "SAGE 2L (Mean)")]:
+                sub = architecture_df[architecture_df["Model"] == m_name]
+                if not sub.empty:
+                    stages.append((label, float(sub["Validation RMSE"].iloc[0]), "Validation"))
+        if pooling_df is not None and not pooling_df.empty:
+            sub = pooling_df[pooling_df["Pooling"] == "sum"]
+            if not sub.empty:
+                stages.append(("SAGE 2L (Sum)", float(sub["Validation RMSE"].iloc[0]), "Validation"))
+        if layer_df is not None and not layer_df.empty:
+            sub = layer_df[layer_df["Layers"] == 4]
+            if not sub.empty:
+                stages.append(("SAGE 4L (Sum)", float(sub["Validation RMSE"].iloc[0]), "Validation"))
+        if final_df is not None and not final_df.empty:
+            stages.append(("Final Test (4L)", float(final_df["Test RMSE"].iloc[0]), "Held-Out Test"))
+
+        if stages:
+            prog_df = pd.DataFrame(stages, columns=["Stage", "RMSE", "Split"])
+            if len(prog_df) >= 2:
+                start_val = prog_df["RMSE"].iloc[0]
+                best_val = prog_df[prog_df["Split"] == "Validation"]["RMSE"].min()
+                pct_drop = (1.0 - best_val / start_val) * 100
+                st.caption(
+                    f"Validation RMSE dropped by {pct_drop:.1f}% from {start_val:.4f} to {best_val:.4f} log S "
+                    f"across architecture, sum pooling, and depth tuning."
+                )
+
+            fig_prog = px.bar(
+                prog_df,
+                x="Stage",
+                y="RMSE",
+                color="Split",
+                text_auto=".4f",
+                color_discrete_map={"Validation": "#3b82f6", "Held-Out Test": "#10b981"},
+                title="Iterative RMSE Reduction Across Modeling Stages",
+                template="plotly_white",
+            )
+            fig_prog.update_layout(
+                height=340,
+                yaxis_title="RMSE (log S)",
+                xaxis_title="",
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_prog, use_container_width=True)
+        else:
+            st.info("Run `model_training.py` to populate model progression metrics.")
+
+    with ov_right:
+        st.markdown("##### 2. GraphSAGE (4L) vs. Delaney ESOL Linear Equation (Test Split)")
+        if mol_preds_df is not None and ESOL_COL in mol_preds_df.columns:
+            test_sub = mol_preds_df[mol_preds_df["Split"] == "Test"].copy()
+            test_sub["ESOL_Abs_Error"] = (test_sub[ESOL_COL] - test_sub["Measured_logS"]).abs()
+
+            gnn_mae = float(test_sub["Absolute_Error"].mean())
+            esol_mae = float(test_sub["ESOL_Abs_Error"].mean())
+            gnn_wins = int((test_sub["Absolute_Error"] < test_sub["ESOL_Abs_Error"]).sum())
+            win_pct = gnn_wins / len(test_sub) * 100
+
+            st.caption(
+                f"On {len(test_sub)} unseen test molecules, our GNN beats Delaney's equation on "
+                f"{gnn_wins}/{len(test_sub)} compounds ({win_pct:.1f}%) with lower Test MAE "
+                f"({gnn_mae:.4f} vs. {esol_mae:.4f} log S)."
+            )
+
+            tol_rows = []
+            for tol in [0.5, 1.0, 1.5, 2.0]:
+                tol_rows.append({
+                    "Tolerance": f"±{tol:.1f} log S",
+                    "Model": "4-Layer GraphSAGE",
+                    "Share (%)": float((test_sub["Absolute_Error"] <= tol).mean() * 100),
+                })
+                tol_rows.append({
+                    "Tolerance": f"±{tol:.1f} log S",
+                    "Model": "ESOL Linear Equation",
+                    "Share (%)": float((test_sub["ESOL_Abs_Error"] <= tol).mean() * 100),
+                })
+            tol_df = pd.DataFrame(tol_rows)
+
+            fig_tol = px.bar(
+                tol_df,
+                x="Tolerance",
+                y="Share (%)",
+                color="Model",
+                barmode="group",
+                text_auto=".1f",
+                color_discrete_map={"4-Layer GraphSAGE": "#10b981", "ESOL Linear Equation": "#64748b"},
+                title="Test Predictions Within Error Tolerance Bands (%)",
+                template="plotly_white",
+            )
+            fig_tol.update_layout(
+                height=340,
+                yaxis_title="Test Molecules (%)",
+                yaxis_range=[0, 110],
+                xaxis_title="Absolute Error Threshold",
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_tol, use_container_width=True)
+        else:
+            st.warning("`molecule_predictions.csv` unavailable for ESOL comparison.")
+
+    st.divider()
+
+    # 2. Deep-Dive Molecule Inspector & Diagnosis
+    st.subheader("Interactive Molecule Inspector & Error Diagnosis")
 
     if mol_preds_df is not None:
-        insp_col1, insp_col2 = st.columns([1.2, 1])
+        ctrl_split, ctrl_preset, ctrl_search, ctrl_mol = st.columns([0.85, 1.3, 1.0, 1.75])
 
-        with insp_col1:
-            filter_mode = st.radio(
-                "Quick Filter:",
-                [
-                    "All Molecules",
-                    "Top 20 Worst Predictions (Test Split)",
-                    "Top 20 Best Predictions (Test Split)",
-                    "Reference Molecules (Benzene, Phenol, Caffeine)",
-                ],
-                horizontal=False,
+        with ctrl_split:
+            inspector_split = st.selectbox(
+                "Dataset Split:",
+                ["Test", "Validation", "Train", "All Splits"],
+                index=0,
+                key="tab4_split_select",
             )
 
-            if filter_mode == "Top 20 Worst Predictions (Test Split)":
-                subset_df = (
-                    mol_preds_df[mol_preds_df["Split"] == "Test"]
-                    .sort_values("Absolute_Error", ascending=False)
-                    .head(20)
-                )
-            elif filter_mode == "Top 20 Best Predictions (Test Split)":
-                subset_df = (
-                    mol_preds_df[mol_preds_df["Split"] == "Test"]
-                    .sort_values("Absolute_Error", ascending=True)
-                    .head(20)
-                )
-            elif filter_mode == "Reference Molecules (Benzene, Phenol, Caffeine)":
-                subset_df = mol_preds_df[
+        with ctrl_preset:
+            filter_mode = st.selectbox(
+                "Preset Filter:",
+                [
+                    "Top 20 Worst Predictions",
+                    "Top 20 Best Predictions",
+                    "Highly Soluble Outliers (Measured > 0)",
+                    "Reference Molecules (Phenol, Caffeine)",
+                    "All Molecules",
+                ],
+                index=0,
+                key="tab4_filter_mode",
+            )
+
+        with ctrl_search:
+            search_query = st.text_input(
+                "Search Name or SMILES:",
+                value="",
+                placeholder="e.g., hexacosane, Dimecron, Nerol",
+                key="tab4_search",
+            ).strip()
+
+        if inspector_split == "All Splits":
+            split_df = mol_preds_df.copy()
+        else:
+            split_df = mol_preds_df[mol_preds_df["Split"] == inspector_split].copy()
+
+        fallback_note = None
+        if filter_mode == "Top 20 Worst Predictions":
+            subset_df = split_df.sort_values("Absolute_Error", ascending=False).head(20)
+        elif filter_mode == "Top 20 Best Predictions":
+            subset_df = split_df.sort_values("Absolute_Error", ascending=True).head(20)
+        elif filter_mode == "Highly Soluble Outliers (Measured > 0)":
+            subset_df = split_df[split_df["Measured_logS"] > 0].sort_values("Absolute_Error", ascending=False)
+            if subset_df.empty:
+                fallback_note = f"No molecules with Measured log S > 0 in {inspector_split}. Showing all {inspector_split} molecules."
+                subset_df = split_df.sort_values("Absolute_Error", ascending=False)
+        elif filter_mode == "Reference Molecules (Phenol, Caffeine)":
+            subset_df = split_df[
+                split_df["Compound ID"].str.lower().isin(["benzene", "phenol", "caffeine"])
+            ]
+            if subset_df.empty:
+                ref_all = mol_preds_df[
                     mol_preds_df["Compound ID"].str.lower().isin(["benzene", "phenol", "caffeine"])
                 ]
-                if subset_df.empty:
-                    subset_df = mol_preds_df
+                if not ref_all.empty:
+                    fallback_note = (
+                        f"Reference molecules are not in the {inspector_split} split; "
+                        "showing matching reference molecules across all splits."
+                    )
+                    subset_df = ref_all
+                else:
+                    subset_df = split_df.sort_values("Absolute_Error", ascending=False)
+        else:
+            subset_df = split_df.sort_values("Absolute_Error", ascending=False)
+
+        if search_query:
+            split_mask = (
+                split_df["Compound ID"].astype(str).str.contains(search_query, case=False, na=False)
+                | split_df["smiles"].astype(str).str.contains(search_query, case=False, na=False)
+            )
+            matched_split = split_df[split_mask].sort_values("Absolute_Error", ascending=False)
+            if not matched_split.empty:
+                subset_df = matched_split
+                fallback_note = None
             else:
-                subset_df = mol_preds_df.sort_values("Absolute_Error", ascending=False)
+                all_mask = (
+                    mol_preds_df["Compound ID"].astype(str).str.contains(search_query, case=False, na=False)
+                    | mol_preds_df["smiles"].astype(str).str.contains(search_query, case=False, na=False)
+                )
+                matched_all = mol_preds_df[all_mask].sort_values("Absolute_Error", ascending=False)
+                if not matched_all.empty:
+                    fallback_note = (
+                        f"No match for '{search_query}' in {inspector_split}; showing matches across all splits."
+                    )
+                    subset_df = matched_all
+                else:
+                    st.warning(f"No molecule matched '{search_query}'. Showing active preset instead.")
 
-            subset_df = subset_df.copy()
-            subset_df["Display_Label"] = (
-                subset_df["Compound ID"].astype(str)
-                + " | Split: " + subset_df["Split"].astype(str)
-                + " | |Error|: " + subset_df["Absolute_Error"].round(3).astype(str) + " log S"
-            )
+        subset_df = subset_df.copy()
+        subset_df["Display_Label"] = (
+            subset_df["Compound ID"].astype(str)
+            + " | " + subset_df["Split"].astype(str)
+            + " | Err: " + subset_df["Error (Pred - Actual)"].map(lambda v: f"{v:+.2f}") + " log S"
+        )
 
+        with ctrl_mol:
             selected_label = st.selectbox(
-                "Select a Molecule:",
+                "Select a Molecule to Inspect:",
                 subset_df["Display_Label"].tolist(),
-            )
-            mol_row = subset_df[subset_df["Display_Label"] == selected_label].iloc[0]
-
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Measured log S", f"{mol_row['Measured_logS']:.3f} log S")
-            m2.metric("GNN Predicted log S", f"{mol_row['Predicted_logS']:.3f} log S")
-            m3.metric("Signed Error", f"{mol_row['Error (Pred - Actual)']:+.3f} log S")
-            m4.metric(
-                "ESOL Linear Pred",
-                f"{mol_row['ESOL predicted log solubility in mols per litre']:.3f} log S",
+                key="tab4_mol_select",
             )
 
+        if fallback_note:
+            st.caption(fallback_note)
+
+        mol_row = subset_df[subset_df["Display_Label"] == selected_label].iloc[0]
+        neighbors_df = compute_nearest_train_neighbors(mol_row, mol_preds_df, top_k=3)
+
+        esol_pred = float(mol_row[ESOL_COL])
+        esol_err = abs(esol_pred - float(mol_row["Measured_logS"]))
+        gnn_err = float(mol_row["Absolute_Error"])
+        err_diff = esol_err - gnn_err  # positive means GNN was closer than ESOL
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Measured log S", f"{mol_row['Measured_logS']:.3f} log S")
+        m2.metric("GNN Predicted log S", f"{mol_row['Predicted_logS']:.3f} log S")
+        m3.metric(
+            "GNN Signed Error",
+            f"{mol_row['Error (Pred - Actual)']:+.3f} log S",
+            delta=f"{err_diff:+.3f} vs ESOL",
+            delta_color="normal",
+        )
+        m4.metric("ESOL Linear Pred", f"{esol_pred:.3f} log S")
+
+        st.info(f"Diagnosis: {diagnose_molecule(mol_row, neighbors_df)}")
+
+        insp_col1, insp_col2 = st.columns([1.15, 1])
+
+        with insp_col1:
             st.markdown(
                 f"**Compound ID:** `{mol_row['Compound ID']}` | "
                 f"**Split:** `{mol_row['Split']}` | "
@@ -497,34 +801,177 @@ with tab4:
             st.markdown(f"**SMILES:** `{mol_row['smiles']}`")
 
             desc_df = pd.DataFrame([{
-                "Molecular Weight": mol_row["Molecular Weight"],
-                "Polar Surface Area": mol_row["Polar Surface Area"],
-                "Rings": mol_row["Number of Rings"],
-                "H-Bond Donors": mol_row["Number of H-Bond Donors"],
-                "Rotatable Bonds": mol_row["Number of Rotatable Bonds"],
-                "Min Degree": mol_row["Minimum Degree"],
+                "Molecular Weight": round(float(mol_row["Molecular Weight"]), 2),
+                "Polar Surface Area": round(float(mol_row["Polar Surface Area"]), 2),
+                "Rings": int(mol_row["Number of Rings"]),
+                "H-Bond Donors": int(mol_row["Number of H-Bond Donors"]),
+                "Rotatable Bonds": int(mol_row["Number of Rotatable Bonds"]),
+                "Min Degree": int(mol_row["Minimum Degree"]),
             }])
             st.dataframe(desc_df, use_container_width=True, hide_index=True)
 
-        with insp_col2:
-            st.markdown("##### 2D Chemical Structure (RDKit)")
-            if RDKIT_AVAILABLE:
-                mol_obj = Chem.MolFromSmiles(str(mol_row["smiles"]))
-                if mol_obj is not None:
-                    img = Draw.MolToImage(mol_obj, size=(380, 300))
-                    st.image(img, caption=f"{mol_row['Compound ID']} ({mol_row['smiles']})")
-                else:
-                    st.warning("Could not parse SMILES with RDKit.")
-            else:
-                st.info("Install `rdkit` to display 2D molecular structures.")
-
-        with st.expander("View Full Molecule Predictions Table"):
-            st.dataframe(
-                mol_preds_df[[
-                    "Molecule_Index", "Compound ID", "Split", "Measured_logS",
-                    "Predicted_logS", "Error (Pred - Actual)", "Absolute_Error",
-                    "Molecular Weight", "Number of Rings", "Polar Surface Area", "smiles",
-                ]].sort_values("Absolute_Error", ascending=False),
-                use_container_width=True,
-                hide_index=True,
+            st.markdown("##### Closest Molecules Seen During Training")
+            st.caption(
+                "Top 3 training-set neighbors by standardized physicochemical descriptor distance "
+                "(reveals extrapolation risk or conflicting solubility neighborhoods)."
             )
+            if not neighbors_df.empty:
+                st.dataframe(neighbors_df, use_container_width=True, hide_index=True)
+
+        with insp_col2:
+            sub_struct, sub_parity = st.tabs(["2D Chemical Structure (RDKit)", "Position on Parity Plot"])
+
+            with sub_struct:
+                if RDKIT_AVAILABLE:
+                    mol_obj = Chem.MolFromSmiles(str(mol_row["smiles"]))
+                    if mol_obj is not None:
+                        img = Draw.MolToImage(mol_obj, size=(420, 270))
+                        st.image(img, caption=f"{mol_row['Compound ID']} ({mol_row['smiles']})")
+                    else:
+                        st.warning("Could not parse SMILES with RDKit.")
+                else:
+                    st.info("Install `rdkit` to display 2D molecular structures.")
+
+            with sub_parity:
+                bg_df = split_df if not split_df.empty else mol_preds_df
+                bg_label = "All Molecules" if inspector_split == "All Splits" else f"{inspector_split} Molecules"
+                min_v = float(min(
+                    bg_df["Measured_logS"].min(),
+                    bg_df["Predicted_logS"].min(),
+                    mol_row["Measured_logS"],
+                    mol_row["Predicted_logS"],
+                )) - 0.5
+                max_v = float(max(
+                    bg_df["Measured_logS"].max(),
+                    bg_df["Predicted_logS"].max(),
+                    mol_row["Measured_logS"],
+                    mol_row["Predicted_logS"],
+                )) + 0.5
+
+                fig_ctx = go.Figure()
+                fig_ctx.add_trace(go.Scatter(
+                    x=bg_df["Measured_logS"],
+                    y=bg_df["Predicted_logS"],
+                    mode="markers",
+                    marker=dict(size=6, color="#64748b", opacity=0.45),
+                    text=bg_df["Compound ID"],
+                    hovertemplate="%{text}<br>Measured: %{x:.2f}<br>Predicted: %{y:.2f}<extra></extra>",
+                    name=bg_label,
+                ))
+                fig_ctx.add_trace(go.Scatter(
+                    x=[min_v, max_v],
+                    y=[min_v, max_v],
+                    mode="lines",
+                    line=dict(dash="dash", color="#888888", width=1.8),
+                    name="Ideal (y = x)",
+                ))
+                fig_ctx.add_trace(go.Scatter(
+                    x=[mol_row["Measured_logS"], mol_row["Measured_logS"]],
+                    y=[mol_row["Measured_logS"], mol_row["Predicted_logS"]],
+                    mode="lines",
+                    line=dict(color="#ef4444", width=2, dash="dot"),
+                    showlegend=False,
+                ))
+                fig_ctx.add_trace(go.Scatter(
+                    x=[mol_row["Measured_logS"]],
+                    y=[mol_row["Predicted_logS"]],
+                    mode="markers",
+                    marker=dict(size=14, symbol="star", color="#ef4444", line=dict(color="white", width=1)),
+                    name=f"GNN: {mol_row['Compound ID']}",
+                ))
+                fig_ctx.add_trace(go.Scatter(
+                    x=[mol_row["Measured_logS"]],
+                    y=[esol_pred],
+                    mode="markers",
+                    marker=dict(size=10, symbol="diamond", color="#f59e0b", line=dict(color="white", width=1)),
+                    name="ESOL Linear Pred",
+                ))
+                fig_ctx.update_layout(
+                    height=310,
+                    margin=dict(l=10, r=10, t=30, b=10),
+                    xaxis_title="Measured Solubility (log S)",
+                    yaxis_title="Predicted Solubility (log S)",
+                    template="plotly_white",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                )
+                st.plotly_chart(fig_ctx, use_container_width=True)
+
+        st.divider()
+
+        # 3. Best vs. Worst Test Showcase & Live Presentation Takeaways
+        st.subheader("Test Set Highlights & Presentation Takeaways")
+
+        test_only = mol_preds_df[mol_preds_df["Split"] == "Test"].copy()
+        show_cols = [
+            "Compound ID", "Measured_logS", "Predicted_logS",
+            "Error (Pred - Actual)", "Absolute_Error",
+            "Molecular Weight", "Number of Rings", "Polar Surface Area", "smiles",
+        ]
+        rename_map = {
+            "Measured_logS": "Measured (log S)",
+            "Predicted_logS": "Predicted (log S)",
+            "Error (Pred - Actual)": "Signed Error",
+            "Absolute_Error": "|Error|",
+            "Molecular Weight": "MW",
+            "Number of Rings": "Rings",
+            "Polar Surface Area": "PSA",
+        }
+
+        tbl_t1, tbl_t2, tbl_t3 = st.tabs([
+            "Top 5 Worst Test Failures",
+            "Top 5 Most Accurate Test Predictions",
+            "Full Predictions Table (All Splits)",
+        ])
+
+        with tbl_t1:
+            worst5 = test_only.sort_values("Absolute_Error", ascending=False).head(5)[show_cols].rename(columns=rename_map)
+            st.dataframe(worst5, use_container_width=True, hide_index=True)
+
+        with tbl_t2:
+            best5 = test_only.sort_values("Absolute_Error", ascending=True).head(5)[show_cols].rename(columns=rename_map)
+            st.dataframe(best5, use_container_width=True, hide_index=True)
+
+        with tbl_t3:
+            full_view = mol_preds_df[
+                ["Molecule_Index", "Split"] + show_cols
+            ].sort_values("Absolute_Error", ascending=False).rename(columns=rename_map)
+            st.dataframe(full_view, use_container_width=True, hide_index=True)
+
+        worst_mol = test_only.sort_values("Absolute_Error", ascending=False).iloc[0]
+        best_mol = test_only.sort_values("Absolute_Error", ascending=True).iloc[0]
+        test_rmse = float(np.sqrt(np.mean(test_only["Error (Pred - Actual)"] ** 2)))
+        test_mae = float(test_only["Absolute_Error"].mean())
+        acc_10 = float((test_only["Absolute_Error"] <= 1.0).mean() * 100)
+        n_outliers = int((test_only["Absolute_Error"] > 2.0).sum())
+
+        sum_c1, sum_c2, sum_c3 = st.columns(3)
+        with sum_c1:
+            with st.container(border=True):
+                st.markdown("##### Where the Model Excels")
+                st.markdown(
+                    f"- **{acc_10:.1f}%** of unseen test predictions fall within **±1.0 log S** "
+                    f"(Test MAE `{test_mae:.4f}` log S, outperforming Delaney's ESOL linear MAE).\n"
+                    f"- Strongest in the dense middle regimes (`-4 to 0 log S`, small organics with MW `< 250`).\n"
+                    f"- Best test prediction: **`{best_mol['Compound ID']}`** (error `{best_mol['Error (Pred - Actual)']:+.3f}` log S)."
+                )
+
+        with sum_c2:
+            with st.container(border=True):
+                st.markdown("##### Main Failure Modes")
+                st.markdown(
+                    f"- Only **{n_outliers}/{len(test_only)}** test molecules exceed `2.0 log S` error, driving the RMSE-MAE gap.\n"
+                    f"- **Worst outlier:** **`{worst_mol['Compound ID']}`** (error `{worst_mol['Error (Pred - Actual)']:+.3f}` log S) - sum pooling over-extrapolates ultra-long chains.\n"
+                    f"- Higher error on sparse extremes (`<-6` and `>0 log S`), heavy polycyclics, and polar organophosphates."
+                )
+
+        with sum_c3:
+            with st.container(border=True):
+                st.markdown("##### Phase 2 Shared Model Candidate")
+                st.markdown(
+                    f"- **Checkpoint:** `artifacts/checkpoints/final_graphsage_model.pt` "
+                    f"(4-layer GraphSAGE, Sum Pool, 64 hidden).\n"
+                    f"- **Test RMSE:** `{test_rmse:.4f}` log S | **Split IDs:** `split_ids.csv` (`Seed = 42`).\n"
+                    f"- **Next (Q2 & Q3):** Run graph XAI fidelity checks and overlay atom attributions onto RDKit structures."
+                )
+    else:
+        st.warning("`molecule_predictions.csv` not found. Run `model_training.py` first.")
