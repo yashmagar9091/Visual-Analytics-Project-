@@ -943,7 +943,7 @@ with tab3:
         else:
             st.warning("`molecule_predictions.csv` not found. Run `model_training.py` first.")
 
-# Tab 4: Overall results synthesis, benchmark comparison, deep-dive inspector & side-by-side comparator
+# Tab 4: Overall results synthesis, benchmark comparison, and deep-dive molecule inspector
 with tab4:
     if show_tab4:
         st.subheader("Overall Results Summary & Classical ESOL Benchmark")
@@ -1106,11 +1106,11 @@ with tab4:
 
         st.divider()
 
-        # 2. Interactive Molecule Inspector & Side-by-Side Comparator
+        # 2. Interactive Molecule Inspector
         st.html('<div id="molecule-inspector-anchor"></div>')
         t4_hdr1, t4_hdr2 = st.columns([2.8, 1.0])
         with t4_hdr1:
-            st.subheader("Interactive Molecule Inspector & Comparison Lab")
+            st.subheader("Interactive Molecule Inspector")
         with t4_hdr2:
             st.button(
                 "← Back to Tab 3 Errors",
@@ -1126,7 +1126,7 @@ with tab4:
             if _jumped_mol:
                 st.success(
                     f"Jumped from Tab 3 to inspect `{_jumped_mol}`. "
-                    "Review its training neighbors below or open the Side-by-Side Comparator."
+                    "Review its diagnosis, descriptors, and closest training neighbors below."
                 )
             if st.session_state.pop("tab4_scroll_to_inspector", False):
                 components.html(
@@ -1156,350 +1156,265 @@ with tab4:
                     st.session_state["tab4_search"] = ""
                     st.session_state["tab4_mol_select"] = make_display_label(target_row)
 
-            insp_mode_single, insp_mode_compare = st.tabs([
-                "Single Molecule Deep-Dive (Click-to-Inspect)",
-                "Side-by-Side Molecule Comparator (Inaccurate vs. Accurate)",
-            ])
+            ctrl_split, ctrl_preset, ctrl_search, ctrl_mol = st.columns([0.85, 1.3, 1.0, 1.75])
 
-            with insp_mode_single:
-                ctrl_split, ctrl_preset, ctrl_search, ctrl_mol = st.columns([0.85, 1.3, 1.0, 1.75])
+            with ctrl_split:
+                inspector_split = st.selectbox(
+                    "Dataset Split:",
+                    ["Test", "Validation", "Train", "All Splits"],
+                    index=0,
+                    key="tab4_split_select",
+                )
 
-                with ctrl_split:
-                    inspector_split = st.selectbox(
-                        "Dataset Split:",
-                        ["Test", "Validation", "Train", "All Splits"],
-                        index=0,
-                        key="tab4_split_select",
-                    )
+            with ctrl_preset:
+                filter_mode = st.selectbox(
+                    "Preset Filter:",
+                    [
+                        "Top 20 Worst Predictions",
+                        "Top 20 Best Predictions",
+                        "Highly Soluble Outliers (Measured > 0)",
+                        "Reference Molecules (Phenol, Caffeine)",
+                        "All Molecules",
+                    ],
+                    index=0,
+                    key="tab4_filter_mode",
+                )
 
-                with ctrl_preset:
-                    filter_mode = st.selectbox(
-                        "Preset Filter:",
-                        [
-                            "Top 20 Worst Predictions",
-                            "Top 20 Best Predictions",
-                            "Highly Soluble Outliers (Measured > 0)",
-                            "Reference Molecules (Phenol, Caffeine)",
-                            "All Molecules",
-                        ],
-                        index=0,
-                        key="tab4_filter_mode",
-                    )
+            with ctrl_search:
+                search_query = st.text_input(
+                    "Search Name or SMILES:",
+                    value="",
+                    placeholder="e.g., hexacosane, Dimecron, Nerol",
+                    key="tab4_search",
+                ).strip()
 
-                with ctrl_search:
-                    search_query = st.text_input(
-                        "Search Name or SMILES:",
-                        value="",
-                        placeholder="e.g., hexacosane, Dimecron, Nerol",
-                        key="tab4_search",
-                    ).strip()
+            if inspector_split == "All Splits":
+                split_df = mol_preds_df.copy()
+            else:
+                split_df = mol_preds_df[mol_preds_df["Split"] == inspector_split].copy()
 
-                if inspector_split == "All Splits":
-                    split_df = mol_preds_df.copy()
-                else:
-                    split_df = mol_preds_df[mol_preds_df["Split"] == inspector_split].copy()
-
-                fallback_note = None
-                if filter_mode == "Top 20 Worst Predictions":
-                    subset_df = split_df.sort_values("Absolute_Error", ascending=False).head(20)
-                elif filter_mode == "Top 20 Best Predictions":
-                    subset_df = split_df.sort_values("Absolute_Error", ascending=True).head(20)
-                elif filter_mode == "Highly Soluble Outliers (Measured > 0)":
-                    subset_df = split_df[split_df["Measured_logS"] > 0].sort_values("Absolute_Error", ascending=False)
-                    if subset_df.empty:
-                        fallback_note = f"No molecules with Measured log S > 0 in {inspector_split}. Showing all {inspector_split} molecules."
-                        subset_df = split_df.sort_values("Absolute_Error", ascending=False)
-                elif filter_mode == "Reference Molecules (Phenol, Caffeine)":
-                    subset_df = split_df[
-                        split_df["Compound ID"].str.lower().isin(["benzene", "phenol", "caffeine"])
-                    ]
-                    if subset_df.empty:
-                        ref_all = mol_preds_df[
-                            mol_preds_df["Compound ID"].str.lower().isin(["benzene", "phenol", "caffeine"])
-                        ]
-                        if not ref_all.empty:
-                            fallback_note = (
-                                f"Reference molecules are not in the {inspector_split} split; "
-                                "showing matching reference molecules across all splits."
-                            )
-                            subset_df = ref_all
-                        else:
-                            subset_df = split_df.sort_values("Absolute_Error", ascending=False)
-                else:
+            fallback_note = None
+            if filter_mode == "Top 20 Worst Predictions":
+                subset_df = split_df.sort_values("Absolute_Error", ascending=False).head(20)
+            elif filter_mode == "Top 20 Best Predictions":
+                subset_df = split_df.sort_values("Absolute_Error", ascending=True).head(20)
+            elif filter_mode == "Highly Soluble Outliers (Measured > 0)":
+                subset_df = split_df[split_df["Measured_logS"] > 0].sort_values("Absolute_Error", ascending=False)
+                if subset_df.empty:
+                    fallback_note = f"No molecules with Measured log S > 0 in {inspector_split}. Showing all {inspector_split} molecules."
                     subset_df = split_df.sort_values("Absolute_Error", ascending=False)
-
-                if search_query:
-                    split_mask = (
-                        split_df["Compound ID"].astype(str).str.contains(search_query, case=False, na=False)
-                        | split_df["smiles"].astype(str).str.contains(search_query, case=False, na=False)
-                    )
-                    matched_split = split_df[split_mask].sort_values("Absolute_Error", ascending=False)
-                    if not matched_split.empty:
-                        subset_df = matched_split
-                        fallback_note = None
+            elif filter_mode == "Reference Molecules (Phenol, Caffeine)":
+                subset_df = split_df[
+                    split_df["Compound ID"].str.lower().isin(["benzene", "phenol", "caffeine"])
+                ]
+                if subset_df.empty:
+                    ref_all = mol_preds_df[
+                        mol_preds_df["Compound ID"].str.lower().isin(["benzene", "phenol", "caffeine"])
+                    ]
+                    if not ref_all.empty:
+                        fallback_note = (
+                            f"Reference molecules are not in the {inspector_split} split; "
+                            "showing matching reference molecules across all splits."
+                        )
+                        subset_df = ref_all
                     else:
-                        all_mask = (
-                            mol_preds_df["Compound ID"].astype(str).str.contains(search_query, case=False, na=False)
-                            | mol_preds_df["smiles"].astype(str).str.contains(search_query, case=False, na=False)
-                        )
-                        matched_all = mol_preds_df[all_mask].sort_values("Absolute_Error", ascending=False)
-                        if not matched_all.empty:
-                            fallback_note = (
-                                f"No match for '{search_query}' in {inspector_split}; showing matches across all splits."
-                            )
-                            subset_df = matched_all
-                        else:
-                            st.warning(f"No molecule matched '{search_query}'. Showing active preset instead.")
+                        subset_df = split_df.sort_values("Absolute_Error", ascending=False)
+            else:
+                subset_df = split_df.sort_values("Absolute_Error", ascending=False)
 
-                subset_df = subset_df.copy()
-                subset_df["Display_Label"] = subset_df.apply(make_display_label, axis=1)
-                label_options = subset_df["Display_Label"].tolist()
-
-                if st.session_state.get("tab4_mol_select") not in label_options and label_options:
-                    st.session_state["tab4_mol_select"] = label_options[0]
-
-                with ctrl_mol:
-                    selected_label = st.selectbox(
-                        "Select a Molecule to Inspect:",
-                        label_options,
-                        key="tab4_mol_select",
-                    )
-
-                if fallback_note:
-                    st.caption(fallback_note)
-
-                mol_row = subset_df[subset_df["Display_Label"] == selected_label].iloc[0]
-                current_mol_idx = int(mol_row["Molecule_Index"])
-                neighbors_df = compute_nearest_train_neighbors(mol_row, mol_preds_df, top_k=3)
-
-                esol_pred = float(mol_row[ESOL_COL])
-                esol_err = abs(esol_pred - float(mol_row["Measured_logS"]))
-                gnn_err = float(mol_row["Absolute_Error"])
-                err_diff = esol_err - gnn_err  # positive means GNN was closer than ESOL
-
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Measured log S", f"{mol_row['Measured_logS']:.3f} log S")
-                m2.metric("GNN Predicted log S", f"{mol_row['Predicted_logS']:.3f} log S")
-                m3.metric(
-                    "GNN Signed Error",
-                    f"{mol_row['Error (Pred - Actual)']:+.3f} log S",
-                    delta=f"{err_diff:+.3f} vs ESOL",
-                    delta_color="normal",
+            if search_query:
+                split_mask = (
+                    split_df["Compound ID"].astype(str).str.contains(search_query, case=False, na=False)
+                    | split_df["smiles"].astype(str).str.contains(search_query, case=False, na=False)
                 )
-                m4.metric("ESOL Linear Pred", f"{esol_pred:.3f} log S")
-
-                st.info(f"Diagnosis: {diagnose_molecule(mol_row, neighbors_df)}")
-
-                insp_col1, insp_col2 = st.columns([1.15, 1])
-
-                with insp_col1:
-                    st.markdown(
-                        f"**Compound ID:** `{mol_row['Compound ID']}` | "
-                        f"**Split:** `{mol_row['Split']}` | "
-                        f"**Molecule Index:** `{mol_row['Molecule_Index']}`"
+                matched_split = split_df[split_mask].sort_values("Absolute_Error", ascending=False)
+                if not matched_split.empty:
+                    subset_df = matched_split
+                    fallback_note = None
+                else:
+                    all_mask = (
+                        mol_preds_df["Compound ID"].astype(str).str.contains(search_query, case=False, na=False)
+                        | mol_preds_df["smiles"].astype(str).str.contains(search_query, case=False, na=False)
                     )
-                    st.markdown(f"**SMILES:** `{mol_row['smiles']}`")
-
-                    desc_df = pd.DataFrame([{
-                        "Molecular Weight": round(float(mol_row["Molecular Weight"]), 2),
-                        "Polar Surface Area": round(float(mol_row["Polar Surface Area"]), 2),
-                        "Rings": int(mol_row["Number of Rings"]),
-                        "H-Bond Donors": int(mol_row["Number of H-Bond Donors"]),
-                        "Rotatable Bonds": int(mol_row["Number of Rotatable Bonds"]),
-                        "Min Degree": int(mol_row["Minimum Degree"]),
-                    }])
-                    st.dataframe(desc_df, use_container_width=True, hide_index=True)
-
-                    st.markdown("##### Closest Molecules Seen During Training")
-                    st.caption(
-                        "Top 3 training-set neighbors by standardized physicochemical descriptor distance "
-                        "(reveals extrapolation risk or conflicting solubility neighborhoods)."
-                    )
-                    if not neighbors_df.empty:
-                        st.dataframe(neighbors_df, use_container_width=True, hide_index=True)
-
-                with insp_col2:
-                    sub_struct, sub_parity = st.tabs(["2D Chemical Structure (RDKit)", "Position on Parity Plot (Click to Switch)"])
-
-                    with sub_struct:
-                        img = render_mol_image(mol_row["smiles"], size=(420, 270))
-                        if img is not None:
-                            st.image(img, caption=f"{mol_row['Compound ID']} ({mol_row['smiles']})")
-                        elif RDKIT_AVAILABLE:
-                            st.warning("Could not parse SMILES with RDKit.")
-                        else:
-                            st.info("Install `rdkit` to display 2D molecular structures.")
-
-                    with sub_parity:
-                        st.caption("Click any gray dot below to switch the inspector to that molecule.")
-                        bg_df = split_df if not split_df.empty else mol_preds_df
-                        bg_label = "All Molecules" if inspector_split == "All Splits" else f"{inspector_split} Molecules"
-                        min_v = float(min(
-                            bg_df["Measured_logS"].min(),
-                            bg_df["Predicted_logS"].min(),
-                            mol_row["Measured_logS"],
-                            mol_row["Predicted_logS"],
-                        )) - 0.5
-                        max_v = float(max(
-                            bg_df["Measured_logS"].max(),
-                            bg_df["Predicted_logS"].max(),
-                            mol_row["Measured_logS"],
-                            mol_row["Predicted_logS"],
-                        )) + 0.5
-
-                        fig_ctx = go.Figure()
-                        fig_ctx.add_trace(go.Scatter(
-                            x=bg_df["Measured_logS"],
-                            y=bg_df["Predicted_logS"],
-                            mode="markers",
-                            marker=dict(size=7, color="#64748b", opacity=0.48),
-                            text=bg_df["Compound ID"],
-                            customdata=bg_df[["Molecule_Index"]].to_numpy(),
-                            hovertemplate="%{text}<br>Measured: %{x:.2f}<br>Predicted: %{y:.2f}<extra></extra>",
-                            name=bg_label,
-                        ))
-                        fig_ctx.add_trace(go.Scatter(
-                            x=[min_v, max_v],
-                            y=[min_v, max_v],
-                            mode="lines",
-                            line=dict(dash="dash", color="#888888", width=1.8),
-                            hoverinfo="skip",
-                            name="Ideal (y = x)",
-                        ))
-                        fig_ctx.add_trace(go.Scatter(
-                            x=[mol_row["Measured_logS"], mol_row["Measured_logS"]],
-                            y=[mol_row["Measured_logS"], mol_row["Predicted_logS"]],
-                            mode="lines",
-                            line=dict(color="#ef4444", width=2, dash="dot"),
-                            hoverinfo="skip",
-                            showlegend=False,
-                        ))
-                        fig_ctx.add_trace(go.Scatter(
-                            x=[mol_row["Measured_logS"]],
-                            y=[mol_row["Predicted_logS"]],
-                            mode="markers",
-                            marker=dict(size=14, symbol="star", color="#ef4444", line=dict(color="white", width=1)),
-                            customdata=[[current_mol_idx]],
-                            name=f"GNN: {mol_row['Compound ID']}",
-                        ))
-                        fig_ctx.add_trace(go.Scatter(
-                            x=[mol_row["Measured_logS"]],
-                            y=[esol_pred],
-                            mode="markers",
-                            marker=dict(size=10, symbol="diamond", color="#f59e0b", line=dict(color="white", width=1)),
-                            hoverinfo="skip",
-                            name="ESOL Linear Pred",
-                        ))
-                        fig_ctx.update_layout(
-                            height=300,
-                            margin=dict(l=10, r=10, t=30, b=10),
-                            xaxis_title="Measured Solubility (log S)",
-                            yaxis_title="Predicted Solubility (log S)",
-                            template="plotly_white",
-                            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                    matched_all = mol_preds_df[all_mask].sort_values("Absolute_Error", ascending=False)
+                    if not matched_all.empty:
+                        fallback_note = (
+                            f"No match for '{search_query}' in {inspector_split}; showing matches across all splits."
                         )
-                        ctx_event = st.plotly_chart(
-                            fig_ctx,
-                            use_container_width=True,
-                            on_select="rerun",
-                            selection_mode="points",
-                            key="tab4_mini_parity",
-                        )
-                        clicked_ctx_idx = extract_clicked_mol_index(ctx_event)
-                        if clicked_ctx_idx is None:
-                            st.session_state["tab4_last_ctx_click"] = None
-                        elif (
-                            clicked_ctx_idx != st.session_state.get("tab4_last_ctx_click")
-                            and clicked_ctx_idx != current_mol_idx
-                        ):
-                            st.session_state["tab4_last_ctx_click"] = clicked_ctx_idx
-                            st.session_state["tab4_pending_mol_idx"] = clicked_ctx_idx
-                            st.rerun()
+                        subset_df = matched_all
+                    else:
+                        st.warning(f"No molecule matched '{search_query}'. Showing active preset instead.")
 
-            with insp_mode_compare:
+            subset_df = subset_df.copy()
+            subset_df["Display_Label"] = subset_df.apply(make_display_label, axis=1)
+            label_options = subset_df["Display_Label"].tolist()
+
+            if st.session_state.get("tab4_mol_select") not in label_options and label_options:
+                st.session_state["tab4_mol_select"] = label_options[0]
+
+            with ctrl_mol:
+                selected_label = st.selectbox(
+                    "Select a Molecule to Inspect:",
+                    label_options,
+                    key="tab4_mol_select",
+                )
+
+            if fallback_note:
+                st.caption(fallback_note)
+
+            mol_row = subset_df[subset_df["Display_Label"] == selected_label].iloc[0]
+            current_mol_idx = int(mol_row["Molecule_Index"])
+            neighbors_df = compute_nearest_train_neighbors(mol_row, mol_preds_df, top_k=3)
+
+            esol_pred = float(mol_row[ESOL_COL])
+            esol_err = abs(esol_pred - float(mol_row["Measured_logS"]))
+            gnn_err = float(mol_row["Absolute_Error"])
+            err_diff = esol_err - gnn_err  # positive means GNN was closer than ESOL
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Measured log S", f"{mol_row['Measured_logS']:.3f} log S")
+            m2.metric("GNN Predicted log S", f"{mol_row['Predicted_logS']:.3f} log S")
+            m3.metric(
+                "GNN Signed Error",
+                f"{mol_row['Error (Pred - Actual)']:+.3f} log S",
+                delta=f"{err_diff:+.3f} vs ESOL",
+                delta_color="normal",
+            )
+            m4.metric("ESOL Linear Pred", f"{esol_pred:.3f} log S")
+
+            st.info(f"Diagnosis: {diagnose_molecule(mol_row, neighbors_df)}")
+
+            insp_col1, insp_col2 = st.columns([1.15, 1])
+
+            with insp_col1:
+                st.markdown(
+                    f"**Compound ID:** `{mol_row['Compound ID']}` | "
+                    f"**Split:** `{mol_row['Split']}` | "
+                    f"**Molecule Index:** `{mol_row['Molecule_Index']}`"
+                )
+                st.markdown(f"**SMILES:** `{mol_row['smiles']}`")
+
+                desc_df = pd.DataFrame([{
+                    "Molecular Weight": round(float(mol_row["Molecular Weight"]), 2),
+                    "Polar Surface Area": round(float(mol_row["Polar Surface Area"]), 2),
+                    "Rings": int(mol_row["Number of Rings"]),
+                    "H-Bond Donors": int(mol_row["Number of H-Bond Donors"]),
+                    "Rotatable Bonds": int(mol_row["Number of Rotatable Bonds"]),
+                    "Min Degree": int(mol_row["Minimum Degree"]),
+                }])
+                st.dataframe(desc_df, use_container_width=True, hide_index=True)
+
+                st.markdown("##### Closest Molecules Seen During Training")
                 st.caption(
-                    "Compare any inaccurate outlier side-by-side against an accurate prediction "
-                    "to explain Question 1 molecular examples during your presentation."
+                    "Top 3 training-set neighbors by standardized physicochemical descriptor distance "
+                    "(reveals extrapolation risk or conflicting solubility neighborhoods)."
                 )
+                if not neighbors_df.empty:
+                    st.dataframe(neighbors_df, use_container_width=True, hide_index=True)
 
-                all_names = mol_preds_df.sort_values(["Split", "Absolute_Error"], ascending=[True, False])["Compound ID"].astype(str).tolist()
-                unique_names = list(dict.fromkeys(all_names))
+            with insp_col2:
+                sub_struct, sub_parity = st.tabs(["2D Chemical Structure (RDKit)", "Position on Parity Plot (Click to Switch)"])
 
-                def _apply_pair(left_name, right_name):
-                    if left_name in unique_names:
-                        st.session_state["cmp_left_mol"] = left_name
-                    if right_name in unique_names:
-                        st.session_state["cmp_right_mol"] = right_name
+                with sub_struct:
+                    img = render_mol_image(mol_row["smiles"], size=(420, 270))
+                    if img is not None:
+                        st.image(img, caption=f"{mol_row['Compound ID']} ({mol_row['smiles']})")
+                    elif RDKIT_AVAILABLE:
+                        st.warning("Could not parse SMILES with RDKit.")
+                    else:
+                        st.info("Install `rdkit` to display 2D molecular structures.")
 
-                p_b1, p_b2, p_b3, p_b4 = st.columns(4)
-                with p_b1:
-                    st.button(
-                        "hexacosane vs. Nerol (Tail vs. Core)",
-                        on_click=_apply_pair,
-                        args=("hexacosane", "Nerol"),
-                        use_container_width=True,
+                with sub_parity:
+                    st.caption("Click any gray dot below to switch the inspector to that molecule.")
+                    bg_df = split_df if not split_df.empty else mol_preds_df
+                    bg_label = "All Molecules" if inspector_split == "All Splits" else f"{inspector_split} Molecules"
+                    min_v = float(min(
+                        bg_df["Measured_logS"].min(),
+                        bg_df["Predicted_logS"].min(),
+                        mol_row["Measured_logS"],
+                        mol_row["Predicted_logS"],
+                    )) - 0.5
+                    max_v = float(max(
+                        bg_df["Measured_logS"].max(),
+                        bg_df["Predicted_logS"].max(),
+                        mol_row["Measured_logS"],
+                        mol_row["Predicted_logS"],
+                    )) + 0.5
+
+                    fig_ctx = go.Figure()
+                    fig_ctx.add_trace(go.Scatter(
+                        x=bg_df["Measured_logS"],
+                        y=bg_df["Predicted_logS"],
+                        mode="markers",
+                        marker=dict(size=7, color="#64748b", opacity=0.48),
+                        text=bg_df["Compound ID"],
+                        customdata=bg_df[["Molecule_Index"]].to_numpy(),
+                        hovertemplate="%{text}<br>Measured: %{x:.2f}<br>Predicted: %{y:.2f}<extra></extra>",
+                        name=bg_label,
+                    ))
+                    fig_ctx.add_trace(go.Scatter(
+                        x=[min_v, max_v],
+                        y=[min_v, max_v],
+                        mode="lines",
+                        line=dict(dash="dash", color="#888888", width=1.8),
+                        hoverinfo="skip",
+                        name="Ideal (y = x)",
+                    ))
+                    fig_ctx.add_trace(go.Scatter(
+                        x=[mol_row["Measured_logS"], mol_row["Measured_logS"]],
+                        y=[mol_row["Measured_logS"], mol_row["Predicted_logS"]],
+                        mode="lines",
+                        line=dict(color="#ef4444", width=2, dash="dot"),
+                        hoverinfo="skip",
+                        showlegend=False,
+                    ))
+                    fig_ctx.add_trace(go.Scatter(
+                        x=[mol_row["Measured_logS"]],
+                        y=[mol_row["Predicted_logS"]],
+                        mode="markers",
+                        marker=dict(size=14, symbol="star", color="#ef4444", line=dict(color="white", width=1)),
+                        customdata=[[current_mol_idx]],
+                        name=f"GNN: {mol_row['Compound ID']}",
+                    ))
+                    fig_ctx.add_trace(go.Scatter(
+                        x=[mol_row["Measured_logS"]],
+                        y=[esol_pred],
+                        mode="markers",
+                        marker=dict(size=10, symbol="diamond", color="#f59e0b", line=dict(color="white", width=1)),
+                        hoverinfo="skip",
+                        name="ESOL Linear Pred",
+                    ))
+                    fig_ctx.update_layout(
+                        height=300,
+                        margin=dict(l=10, r=10, t=30, b=10),
+                        xaxis_title="Measured Solubility (log S)",
+                        yaxis_title="Predicted Solubility (log S)",
+                        template="plotly_white",
+                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
                     )
-                with p_b2:
-                    st.button(
-                        "Dimecron vs. Erythritol (Both >0 log S)",
-                        on_click=_apply_pair,
-                        args=("Dimecron", "Erythritol"),
+                    ctx_event = st.plotly_chart(
+                        fig_ctx,
                         use_container_width=True,
+                        on_select="rerun",
+                        selection_mode="points",
+                        key="tab4_mini_parity",
                     )
-                with p_b3:
-                    st.button(
-                        "norbormide vs. Phenol (7 Rings vs. 1 Ring)",
-                        on_click=_apply_pair,
-                        args=("norbormide", "Phenol"),
-                        use_container_width=True,
-                    )
-                with p_b4:
-                    st.button(
-                        "Tetrafluthrin vs. 2-Ethylhexanal",
-                        on_click=_apply_pair,
-                        args=("Tetrafluthrin", "2-Ethylhexanal"),
-                        use_container_width=True,
-                    )
-
-                if "cmp_left_mol" not in st.session_state:
-                    st.session_state["cmp_left_mol"] = "hexacosane" if "hexacosane" in unique_names else unique_names[0]
-                if "cmp_right_mol" not in st.session_state:
-                    st.session_state["cmp_right_mol"] = "Nerol" if "Nerol" in unique_names else unique_names[-1]
-
-                cmp_c1, cmp_c2 = st.columns(2)
-
-                for col_box, key_name, header_label in [
-                    (cmp_c1, "cmp_left_mol", "Molecule A (Failure / Outlier)"),
-                    (cmp_c2, "cmp_right_mol", "Molecule B (Accurate / Reference)"),
-                ]:
-                    with col_box:
-                        chosen_name = st.selectbox(header_label, unique_names, key=key_name)
-                        c_row = mol_preds_df[mol_preds_df["Compound ID"] == chosen_name].iloc[0]
-                        c_nb = compute_nearest_train_neighbors(c_row, mol_preds_df, top_k=3)
-
-                        with st.container(border=True):
-                            cm1, cm2, cm3 = st.columns(3)
-                            cm1.metric("Measured", f"{c_row['Measured_logS']:.3f}")
-                            cm2.metric("Predicted", f"{c_row['Predicted_logS']:.3f}")
-                            cm3.metric("Error", f"{c_row['Error (Pred - Actual)']:+.3f}")
-
-                            c_img = render_mol_image(c_row["smiles"], size=(380, 220))
-                            if c_img is not None:
-                                st.image(c_img, caption=f"{c_row['Compound ID']} ({c_row['Split']} split)")
-
-                            st.caption(
-                                f"MW: {c_row['Molecular Weight']:.1f} | Rings: {int(c_row['Number of Rings'])} | "
-                                f"Rot. Bonds: {int(c_row['Number of Rotatable Bonds'])} | "
-                                f"PSA: {c_row['Polar Surface Area']:.1f} | "
-                                f"ESOL Pred: {c_row[ESOL_COL]:.3f}"
-                            )
-                            st.info(diagnose_molecule(c_row, c_nb))
+                    clicked_ctx_idx = extract_clicked_mol_index(ctx_event)
+                    if clicked_ctx_idx is None:
+                        st.session_state["tab4_last_ctx_click"] = None
+                    elif (
+                        clicked_ctx_idx != st.session_state.get("tab4_last_ctx_click")
+                        and clicked_ctx_idx != current_mol_idx
+                    ):
+                        st.session_state["tab4_last_ctx_click"] = clicked_ctx_idx
+                        st.session_state["tab4_pending_mol_idx"] = clicked_ctx_idx
+                        st.rerun()
 
             st.divider()
 
             # 3. Best vs. Worst Test Showcase (Clickable Rows) & Live Presentation Takeaways
             st.subheader("Test Set Highlights & Presentation Takeaways")
-            st.caption("Click any row in the tables below to load that molecule into the Single Molecule Inspector above.")
+            st.caption("Click any row in the tables below to load that molecule into the Molecule Inspector above.")
 
             test_only = mol_preds_df[mol_preds_df["Split"] == "Test"].copy()
             show_cols = [
