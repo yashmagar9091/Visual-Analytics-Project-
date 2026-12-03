@@ -541,6 +541,7 @@ with tab1:
 
 # Tab 2: Split comparison and training curves
 # Tab 2: Split comparison and training curves
+# Tab 2: Split comparison, training curves, and model progression
 with tab2:
     if show_tab2:
         col_s1, col_s2 = st.columns([1.15, 1], gap="medium")
@@ -605,7 +606,7 @@ with tab2:
                     use_container_width=True,
                     config={"displayModeBar": False},
                 )
-                st.dataframe(split_comp_df, use_container_width=True, hide_index=True, height=215)
+                st.dataframe(split_comp_df, use_container_width=True, hide_index=True, height=235)
             else:
                 st.info("Run `model_training.py` to generate `split_comparison.csv`.")
 
@@ -656,8 +657,8 @@ with tab2:
                     ),
                     xaxis_title="Epoch",
                     yaxis_title="RMSE" if "RMSE" in loss_unit else "MSE",
-                    height=310,
-                    margin=dict(l=12, r=12, t=56, b=32),
+                    height=275,
+                    margin=dict(l=12, r=12, t=56, b=28),
                     paper_bgcolor="rgba(0, 0, 0, 0)",
                     plot_bgcolor="rgba(0, 0, 0, 0)",
                     xaxis=dict(showgrid=False),
@@ -677,7 +678,81 @@ with tab2:
                 )
             else:
                 st.warning("`final_training_curves.csv` not found. Run `model_training.py` first.")
-# Tab 3: Interactive error analysis by solubility, structure, and split
+
+            # Model Progression card placed right below Training Curves
+            with st.container(border=True):
+                stages = []
+                if baseline_df is not None and not baseline_df.empty:
+                    mean_rows = baseline_df[baseline_df["Model"] == "Mean Baseline"]
+                    if not mean_rows.empty:
+                        stages.append(("Mean", float(mean_rows["Validation RMSE"].iloc[0]), "Validation"))
+                if architecture_df is not None and not architecture_df.empty:
+                    for m_name, label in [("GCN", "GCN"), ("GraphSAGE", "SAGE 2L")]:
+                        sub = architecture_df[architecture_df["Model"] == m_name]
+                        if not sub.empty:
+                            stages.append((label, float(sub["Validation RMSE"].iloc[0]), "Validation"))
+                if pooling_df is not None and not pooling_df.empty:
+                    sub = pooling_df[pooling_df["Pooling"] == "sum"]
+                    if not sub.empty:
+                        stages.append(("SAGE 2L Sum", float(sub["Validation RMSE"].iloc[0]), "Validation"))
+                if layer_df is not None and not layer_df.empty:
+                    sub = layer_df[layer_df["Layers"] == 4]
+                    if not sub.empty:
+                        stages.append(("SAGE 4L Sum", float(sub["Validation RMSE"].iloc[0]), "Validation"))
+                if final_df is not None and not final_df.empty:
+                    stages.append(("Test (4L)", float(final_df["Test RMSE"].iloc[0]), "Held-Out Test"))
+
+                if stages:
+                    prog_df = pd.DataFrame(stages, columns=["Stage", "RMSE", "Split"])
+                    st.markdown("**Model Progression (Baseline → 4-Layer GraphSAGE)**")
+                    if len(prog_df) >= 2:
+                        start_val = prog_df["RMSE"].iloc[0]
+                        best_val = prog_df[prog_df["Split"] == "Validation"]["RMSE"].min()
+                        pct_drop = (1.0 - best_val / start_val) * 100
+                        st.caption(
+                            f"Validation RMSE dropped {pct_drop:.1f}% ({start_val:.4f} → {best_val:.4f} log S)."
+                        )
+
+                    fig_prog = px.bar(
+                        prog_df,
+                        x="Stage",
+                        y="RMSE",
+                        color="Split",
+                        text_auto=".4f",
+                        color_discrete_map={"Validation": "#3b82f6", "Held-Out Test": "#10b981"},
+                        template="plotly_white",
+                    )
+                    fig_prog.update_traces(textposition="outside", cliponaxis=False)
+                    fig_prog.update_layout(
+                        height=170,
+                        bargap=0.35,
+                        margin=dict(l=8, r=8, t=22, b=18),
+                        paper_bgcolor="rgba(0, 0, 0, 0)",
+                        plot_bgcolor="rgba(0, 0, 0, 0)",
+                        yaxis_title="RMSE",
+                        xaxis_title="",
+                        xaxis=dict(showgrid=False, tickfont=dict(size=9.5)),
+                        yaxis=dict(
+                            range=[0, float(prog_df["RMSE"].max()) * 1.28],
+                            gridcolor="rgba(148, 163, 184, 0.14)",
+                        ),
+                        legend=dict(
+                            title="",
+                            orientation="h",
+                            yanchor="bottom",
+                            y=1.02,
+                            xanchor="right",
+                            x=1,
+                            font=dict(size=10),
+                        ),
+                    )
+                    st.plotly_chart(
+                        fig_prog,
+                        use_container_width=True,
+                        config={"displayModeBar": False},
+                    )
+                else:
+                    st.info("Run `model_training.py` to populate model progression metrics.")
 # Tab 3: Interactive error analysis by solubility, structure, and split
 with tab3:
     if show_tab3:
@@ -1132,218 +1207,10 @@ with tab3:
         else:
             st.warning("`molecule_predictions.csv` not found. Run `model_training.py` first.")
 # Tab 4: Overall results synthesis, benchmark comparison, and deep-dive molecule inspector
-# Tab 4: Overall results synthesis, benchmark comparison, and deep-dive molecule inspector
+# Tab 4: Overall results synthesis, deep-dive molecule inspector, and test set highlights
+# Tab 4: Deep-dive molecule inspector and test set highlights
 with tab4:
     if show_tab4:
-        # 1. Model Progression + GNN vs Delaney ESOL Benchmark (aligned bordered cards)
-        ov_left, ov_right = st.columns([1.05, 1], gap="medium")
-
-        with ov_left:
-            with st.container(border=True):
-                st.markdown("**1. Model Progression (Baseline → 4-Layer GraphSAGE)**")
-                stages = []
-                if baseline_df is not None and not baseline_df.empty:
-                    mean_rows = baseline_df[baseline_df["Model"] == "Mean Baseline"]
-                    if not mean_rows.empty:
-                        stages.append(("Mean Baseline", float(mean_rows["Validation RMSE"].iloc[0]), "Validation"))
-                if architecture_df is not None and not architecture_df.empty:
-                    for m_name, label in [("GCN", "GCN (Mean)"), ("GraphSAGE", "SAGE 2L (Mean)")]:
-                        sub = architecture_df[architecture_df["Model"] == m_name]
-                        if not sub.empty:
-                            stages.append((label, float(sub["Validation RMSE"].iloc[0]), "Validation"))
-                if pooling_df is not None and not pooling_df.empty:
-                    sub = pooling_df[pooling_df["Pooling"] == "sum"]
-                    if not sub.empty:
-                        stages.append(("SAGE 2L (Sum)", float(sub["Validation RMSE"].iloc[0]), "Validation"))
-                if layer_df is not None and not layer_df.empty:
-                    sub = layer_df[layer_df["Layers"] == 4]
-                    if not sub.empty:
-                        stages.append(("SAGE 4L (Sum)", float(sub["Validation RMSE"].iloc[0]), "Validation"))
-                if final_df is not None and not final_df.empty:
-                    stages.append(("Final Test (4L)", float(final_df["Test RMSE"].iloc[0]), "Held-Out Test"))
-
-                if stages:
-                    prog_df = pd.DataFrame(stages, columns=["Stage", "RMSE", "Split"])
-                    if len(prog_df) >= 2:
-                        start_val = prog_df["RMSE"].iloc[0]
-                        best_val = prog_df[prog_df["Split"] == "Validation"]["RMSE"].min()
-                        pct_drop = (1.0 - best_val / start_val) * 100
-                        st.caption(
-                            f"Validation RMSE dropped {pct_drop:.1f}% ({start_val:.4f} → {best_val:.4f} log S)."
-                        )
-
-                    fig_prog = px.bar(
-                        prog_df,
-                        x="Stage",
-                        y="RMSE",
-                        color="Split",
-                        text_auto=".4f",
-                        color_discrete_map={"Validation": "#3b82f6", "Held-Out Test": "#10b981"},
-                        template="plotly_white",
-                    )
-                    fig_prog.update_traces(textposition="outside", cliponaxis=False)
-                    fig_prog.update_layout(
-                        height=265,
-                        bargap=0.32,
-                        margin=dict(l=12, r=12, t=36, b=34),
-                        paper_bgcolor="rgba(0, 0, 0, 0)",
-                        plot_bgcolor="rgba(0, 0, 0, 0)",
-                        yaxis_title="RMSE",
-                        xaxis_title="",
-                        xaxis=dict(showgrid=False, tickfont=dict(size=10.5)),
-                        yaxis=dict(
-                            range=[0, float(prog_df["RMSE"].max()) * 1.22],
-                            gridcolor="rgba(148, 163, 184, 0.14)",
-                        ),
-                        legend=dict(
-                            title="",
-                            orientation="h",
-                            yanchor="bottom",
-                            y=1.02,
-                            xanchor="right",
-                            x=1,
-                        ),
-                    )
-                    st.plotly_chart(
-                        fig_prog,
-                        use_container_width=True,
-                        config={"displayModeBar": False},
-                    )
-                else:
-                    st.info("Run `model_training.py` to populate model progression metrics.")
-
-        with ov_right:
-            with st.container(border=True):
-                bm_h1, bm_h2 = st.columns([1.35, 1.35])
-                with bm_h1:
-                    st.markdown("**2. GraphSAGE (4L) vs. ESOL Linear**")
-                with bm_h2:
-                    bench_view = st.radio(
-                        "Benchmark View",
-                        ["Tolerance Bands", "Head-to-Head Scatter"],
-                        horizontal=True,
-                        label_visibility="collapsed",
-                        key="tab4_bench_view",
-                    )
-
-                if mol_preds_df is not None and ESOL_COL in mol_preds_df.columns:
-                    test_sub = mol_preds_df[mol_preds_df["Split"] == "Test"].copy()
-                    test_sub["ESOL_Abs_Error"] = (test_sub[ESOL_COL] - test_sub["Measured_logS"]).abs()
-                    test_sub["Winner"] = np.where(
-                        test_sub["Absolute_Error"] < test_sub["ESOL_Abs_Error"],
-                        "GraphSAGE Closer",
-                        "ESOL Linear Closer",
-                    )
-
-                    gnn_mae = float(test_sub["Absolute_Error"].mean())
-                    esol_mae = float(test_sub["ESOL_Abs_Error"].mean())
-                    gnn_wins = int((test_sub["Absolute_Error"] < test_sub["ESOL_Abs_Error"]).sum())
-                    win_pct = gnn_wins / len(test_sub) * 100
-
-                    st.caption(
-                        f"GNN beats ESOL on {gnn_wins}/{len(test_sub)} test molecules ({win_pct:.1f}%) | "
-                        f"Test MAE: {gnn_mae:.4f} vs. {esol_mae:.4f}."
-                    )
-
-                    if bench_view == "Tolerance Bands":
-                        tol_rows = []
-                        for tol in [0.5, 1.0, 1.5, 2.0]:
-                            tol_rows.append({
-                                "Tolerance": f"±{tol:.1f}",
-                                "Model": "GraphSAGE (4L)",
-                                "Share (%)": float((test_sub["Absolute_Error"] <= tol).mean() * 100),
-                            })
-                            tol_rows.append({
-                                "Tolerance": f"±{tol:.1f}",
-                                "Model": "ESOL Linear",
-                                "Share (%)": float((test_sub["ESOL_Abs_Error"] <= tol).mean() * 100),
-                            })
-                        tol_df = pd.DataFrame(tol_rows)
-
-                        fig_tol = px.bar(
-                            tol_df,
-                            x="Tolerance",
-                            y="Share (%)",
-                            color="Model",
-                            barmode="group",
-                            text_auto=".1f",
-                            color_discrete_map={"GraphSAGE (4L)": "#10b981", "ESOL Linear": "#64748b"},
-                            template="plotly_white",
-                        )
-                        fig_tol.update_traces(textposition="outside", cliponaxis=False)
-                        fig_tol.update_layout(
-                            height=265,
-                            bargap=0.28,
-                            bargroupgap=0.08,
-                            margin=dict(l=12, r=12, t=36, b=34),
-                            paper_bgcolor="rgba(0, 0, 0, 0)",
-                            plot_bgcolor="rgba(0, 0, 0, 0)",
-                            yaxis_title="Test Molecules (%)",
-                            yaxis=dict(range=[0, 118], gridcolor="rgba(148, 163, 184, 0.14)"),
-                            xaxis=dict(title="Error Tolerance (log S)", showgrid=False),
-                            legend=dict(
-                                title="",
-                                orientation="h",
-                                yanchor="bottom",
-                                y=1.02,
-                                xanchor="right",
-                                x=1,
-                            ),
-                        )
-                        st.plotly_chart(
-                            fig_tol,
-                            use_container_width=True,
-                            config={"displayModeBar": False},
-                        )
-                    else:
-                        max_e = float(max(test_sub["Absolute_Error"].max(), test_sub["ESOL_Abs_Error"].max())) + 0.3
-                        fig_h2h = px.scatter(
-                            test_sub,
-                            x="ESOL_Abs_Error",
-                            y="Absolute_Error",
-                            color="Winner",
-                            color_discrete_map={"GraphSAGE Closer": "#10b981", "ESOL Linear Closer": "#f59e0b"},
-                            hover_name="Compound ID",
-                            hover_data={"Measured_logS": ":.2f", "Predicted_logS": ":.2f", ESOL_COL: ":.2f"},
-                            opacity=0.8,
-                            template="plotly_white",
-                        )
-                        fig_h2h.add_trace(go.Scatter(
-                            x=[0, max_e],
-                            y=[0, max_e],
-                            mode="lines",
-                            line=dict(dash="dash", color="#888888", width=1.6),
-                            hoverinfo="skip",
-                            name="Equal Error",
-                        ))
-                        fig_h2h.update_layout(
-                            height=265,
-                            margin=dict(l=12, r=12, t=36, b=34),
-                            paper_bgcolor="rgba(0, 0, 0, 0)",
-                            plot_bgcolor="rgba(0, 0, 0, 0)",
-                            xaxis_title="ESOL Linear |Error|",
-                            yaxis_title="GraphSAGE |Error|",
-                            xaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
-                            yaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
-                            legend=dict(
-                                title="",
-                                orientation="h",
-                                yanchor="bottom",
-                                y=1.02,
-                                xanchor="right",
-                                x=1,
-                                font=dict(size=10.5),
-                            ),
-                        )
-                        st.plotly_chart(
-                            fig_h2h,
-                            use_container_width=True,
-                            config={"displayModeBar": False},
-                        )
-                else:
-                    st.warning("`molecule_predictions.csv` unavailable for ESOL comparison.")
-
-        # 2. Interactive Molecule Inspector (single unified bordered card)
         st.html('<div id="molecule-inspector-anchor"></div>')
 
         if mol_preds_df is not None:
@@ -1358,6 +1225,7 @@ with tab4:
                     st.session_state["tab4_search"] = ""
                     st.session_state["tab4_mol_select"] = make_display_label(target_row)
 
+            # 1. Interactive Molecule Inspector (single unified bordered card)
             with st.container(border=True):
                 t4_hdr1, t4_hdr2 = st.columns([3.0, 0.9])
                 with t4_hdr1:
@@ -1520,7 +1388,7 @@ with tab4:
 
                 st.info(f"**Diagnosis:** {diagnose_molecule(mol_row, neighbors_df)}")
 
-                insp_col1, insp_col2 = st.columns([1.18, 1], gap="medium")
+                insp_col1, insp_col2 = st.columns([1.22, 0.95], gap="medium")
 
                 with insp_col1:
                     st.caption(
@@ -1542,22 +1410,21 @@ with tab4:
                     if not neighbors_df.empty:
                         st.dataframe(neighbors_df, use_container_width=True, hide_index=True, height=144)
                         st.caption(
-                            "**Reading Guide:** **Descriptor Dist** measures property distance in standard deviations "
-                            "(< 0.5 = strong support; > 1.8 = high extrapolation risk). "
-                            "**Tanimoto Sim** measures 2D fingerprint structural overlap (0.0 = completely distinct; 1.0 = identical)."
+                            "**Reading Guide:** **Descriptor Dist** (< 0.5 = strong support; > 1.8 = extrapolation risk). "
+                            "**Tanimoto Sim** (0.0 = distinct; 1.0 = identical structure)."
                         )
 
                 with insp_col2:
                     st.markdown("**2D Structure (RDKit)**")
-                    img = render_mol_image(mol_row["smiles"], size=(380, 220))
+                    img = render_mol_image(mol_row["smiles"], size=(400, 260))
                     if img is not None:
-                        st.image(img, caption=str(mol_row["Compound ID"]))
+                        st.image(img, caption=str(mol_row["Compound ID"]), use_container_width=True)
                     elif RDKIT_AVAILABLE:
                         st.warning("Could not parse SMILES with RDKit.")
                     else:
                         st.info("Install `rdkit` to display 2D molecular structures.")
 
-            # 3. Clickable Test Highlights Table (bordered card)
+            # 2. Clickable Test Highlights Table (bordered card)
             test_only = mol_preds_df[mol_preds_df["Split"] == "Test"].copy()
             show_cols = [
                 "Compound ID", "Measured_logS", "Predicted_logS",
@@ -1575,7 +1442,7 @@ with tab4:
             }
 
             with st.container(border=True):
-                st.markdown("**Test Set Highlights**")
+                st.markdown("**Test Set Highlights** *(click any row to load in the inspector above)*")
                 tbl_t1, tbl_t2 = st.tabs([
                     "Top 5 Worst Test Failures",
                     "Top 5 Most Accurate Test Predictions",
@@ -1622,7 +1489,7 @@ with tab4:
                     )
                     _handle_table_click(ev_best, best5_src, "tab4_last_tbl_best")
 
-            # 4. Summarized Takeaway Cards (short, balanced 3-bullet cards)
+            # 3. Summarized Takeaway Cards (short, balanced 3-bullet cards)
             worst_mol = test_only.sort_values("Absolute_Error", ascending=False).iloc[0]
             best_mol = test_only.sort_values("Absolute_Error", ascending=True).iloc[0]
             test_rmse = float(np.sqrt(np.mean(test_only["Error (Pred - Actual)"] ** 2)))
@@ -1635,7 +1502,7 @@ with tab4:
                 with st.container(border=True):
                     st.markdown("**Where It Excels**")
                     st.markdown(
-                        f"- **{acc_10:.1f}%** within ±1.0 log S (MAE `{test_mae:.4f}`, beats ESOL).\n"
+                        f"- **{acc_10:.1f}%** within ±1.0 log S (MAE `{test_mae:.4f}`).\n"
                         f"- Best in dense middle range (`-4 to 0`, MW `< 250`).\n"
                         f"- Top test hit: **`{best_mol['Compound ID']}`** (`{best_mol['Error (Pred - Actual)']:+.3f}`)."
                     )
@@ -1645,7 +1512,7 @@ with tab4:
                     st.markdown("**Main Failure Modes**")
                     st.markdown(
                         f"- Only **{n_outliers}/{len(test_only)}** test errors exceed `2.0` log S.\n"
-                        f"- Worst outlier: **`{worst_mol['Compound ID']}`** (`{worst_mol['Error (Pred - Actual)']:+.3f}`, long chain).\n"
+                        f"- Worst outlier: **`{worst_mol['Compound ID']}`** (`{worst_mol['Error (Pred - Actual)']:+.3f}`).\n"
                         f"- Hardest cases: sparse tails (`<-6`, `>0`) & heavy rings."
                     )
 
