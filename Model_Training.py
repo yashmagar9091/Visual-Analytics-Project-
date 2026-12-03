@@ -1,736 +1,1661 @@
-# Run: python model_training.py
-# ==========================================
-# TASK 1: MOLECULAR SOLUBILITY PREDICTION
-# Standalone Training & Artifact Generation Script
-# ==========================================
+# Run: streamlit run Task1_dashboard.py
 
-import copy
-import random
+import contextlib
+import inspect
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")  # Non-interactive backend so script runs cleanly in terminal
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import torch
-import torch.nn.functional as F
-from rdkit import Chem
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import train_test_split
-from torch.nn import Linear
-from torch_geometric.data import Data
-from torch_geometric.loader import DataLoader
-from torch_geometric.nn import (
-    GATConv,
-    GCNConv,
-    SAGEConv,
-    global_add_pool,
-    global_max_pool,
-    global_mean_pool,
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+import streamlit.components.v1 as components
+
+try:
+    from rdkit import Chem, DataStructs
+    from rdkit.Chem import AllChem, Draw, rdDepictor
+    try:
+        rdDepictor.SetPreferCoordGen(True)
+    except Exception:
+        pass
+    RDKIT_AVAILABLE = True
+except ImportError:
+    RDKIT_AVAILABLE = False
+
+st.set_page_config(
+    page_title="Molecular Solubility Dashboard",
+    layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
-# ==========================================
-# GLOBAL CONFIGURATION
-# ==========================================
+st.html("""
+<style>
+[data-testid="stMainBlockContainer"] {
+    padding-top: 2rem !important;
+}
+[data-testid="stExpanderDetails"] {
+    padding-top: 0.45rem !important;
+    padding-bottom: 0.55rem !important;
+}
+[data-testid="stExpanderDetails"] [data-testid="stMetricValue"] {
+    font-size: 1.35rem !important;
+    line-height: 1.2 !important;
+}
+[data-testid="stExpanderDetails"] [data-testid="stMetricLabel"] p {
+    font-size: 0.78rem !important;
+}
+[data-testid="stExpanderDetails"] hr {
+    margin: 0.45rem 0 !important;
+}
+</style>
+""")
 
-SEED = 42
-BATCH_SIZE = 32
-EPOCHS = 100
-LEARNING_RATE = 0.001
-BEST_LAYERS = 4  # Upgraded final model depth (4-layer GraphSAGE)
+st.title("Molecular Solubility Dashboard")
 
-TARGET = "measured log solubility in mols per litre"
-FEATURES = [
-    "Minimum Degree",
+BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / "Data" / "delaney-processed.csv"
+RESULTS_DIR = BASE_DIR / "artifacts" / "results"
+
+DESC_COLS = [
     "Molecular Weight",
-    "Number of H-Bond Donors",
-    "Number of Rings",
-    "Number of Rotatable Bonds",
     "Polar Surface Area",
+    "Number of Rings",
+    "Number of H-Bond Donors",
+    "Number of Rotatable Bonds",
+    "Minimum Degree",
+]
+ESOL_COL = "ESOL predicted log solubility in mols per litre"
+SPLIT_COLORS = {"Train": "#6366f1", "Validation": "#f97316", "Test": "#10b981"}
+
+
+@st.cache_data
+def load_data():
+    if DATA_PATH.exists():
+        return pd.read_csv(DATA_PATH)
+    return pd.DataFrame()
+
+
+@st.cache_data
+def load_results(filename):
+    path = RESULTS_DIR / filename
+    if path.exists():
+        return pd.read_csv(path)
+    return None
+
+
+def make_display_label(row):
+    return (
+        f"{row['Compound ID']} | {row['Split']} | "
+        f"Err: {float(row['Error (Pred - Actual)']):+.2f} log S"
+    )
+
+
+def render_mol_image(smiles, size=(420, 270)):
+    if not RDKIT_AVAILABLE:
+        return None
+    mol_obj = Chem.MolFromSmiles(str(smiles))
+    if mol_obj is None:
+        return None
+    try:
+        rdDepictor.Compute2DCoords(mol_obj)
+    except Exception:
+        pass
+    return Draw.MolToImage(mol_obj, size=size)
+
+def render_metric_bar(
+    data,
+    x_col,
+    metric,
+    title,
+    x_label,
+    palette=None,
+    height=230,
+    as_str=False,
+    ref_line=None,
+):
+    plot_df = data.copy().reset_index(drop=True)
+    if as_str:
+        plot_df[x_col] = plot_df[x_col].astype(str)
+
+    default_palette = ["#64748B", "#14B8A6", "#8B5CF6", "#F59E0B"]
+    colors = (palette or default_palette)[: len(plot_df)]
+
+    best_idx = int(plot_df[metric].idxmin())
+    line_widths = [2.0 if i == best_idx else 0.0 for i in range(len(plot_df))]
+    line_colors = [
+        "rgba(255, 255, 255, 0.9)" if i == best_idx else "rgba(0, 0, 0, 0)"
+        for i in range(len(plot_df))
+    ]
+    opacities = [1.0 if i == best_idx else 0.82 for i in range(len(plot_df))]
+
+    y_vals = plot_df[metric].astype(float)
+    y_max = float(y_vals.max())
+    if ref_line is not None:
+        y_max = max(y_max, float(ref_line[0]))
+
+    fig = go.Figure(
+        go.Bar(
+            x=plot_df[x_col],
+            y=y_vals,
+            text=[f"{v:.4f}" for v in y_vals],
+            textposition="outside",
+            cliponaxis=False,
+            marker=dict(
+                color=colors,
+                opacity=opacities,
+                line=dict(color=line_colors, width=line_widths),
+            ),
+            hovertemplate=f"{x_label}: %{{x}}<br>{metric}: %{{y:.4f}} log S<extra></extra>",
+        )
+    )
+
+    if ref_line is not None:
+        ref_val, ref_label = ref_line
+        fig.add_hline(
+            y=ref_val,
+            line_dash="dot",
+            line_color="#F87171",
+            line_width=1.6,
+            annotation_text=ref_label,
+            annotation_position="top right",
+            annotation_font=dict(size=11, color="#FCA5A5"),
+        )
+
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=14), x=0.0, xanchor="left"),
+        height=height,
+        bargap=0.48,
+        margin=dict(l=12, r=12, t=38, b=28),
+        showlegend=False,
+        paper_bgcolor="rgba(0, 0, 0, 0)",
+        plot_bgcolor="rgba(0, 0, 0, 0)",
+        xaxis=dict(
+            title=x_label,
+            type="category",
+            showgrid=False,
+            tickfont=dict(size=11),
+        ),
+        yaxis=dict(
+            title=f"{metric}",
+            range=[0, y_max * 1.24],
+            gridcolor="rgba(148, 163, 184, 0.16)",
+            zerolinecolor="rgba(148, 163, 184, 0.25)",
+            tickfont=dict(size=11),
+        ),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+def bin_descriptor(series, col_name):
+    if col_name == "Molecular Weight":
+        return pd.cut(
+            series,
+            bins=[-np.inf, 150, 250, 350, np.inf],
+            labels=["<150", "150-250", "250-350", ">350"],
+        )
+    if col_name == "Polar Surface Area":
+        return pd.cut(
+            series,
+            bins=[-np.inf, 0.001, 30, 60, np.inf],
+            labels=["0 (Non-polar)", "1-30", "30-60", ">60"],
+        )
+    if col_name == "Number of Rings":
+        return pd.cut(
+            series,
+            bins=[-np.inf, 0, 2, 3, np.inf],
+            labels=["0 rings", "1-2 rings", "3 rings", "4+ rings"],
+        )
+    if col_name == "Number of H-Bond Donors":
+        return pd.cut(
+            series,
+            bins=[-np.inf, 0, 1, 2, np.inf],
+            labels=["0", "1", "2", "3+"],
+        )
+    if col_name == "Number of Rotatable Bonds":
+        return pd.cut(
+            series,
+            bins=[-np.inf, 0, 5, 10, np.inf],
+            labels=["0 (Rigid)", "1-5", "6-10", ">10 (Long)"],
+        )
+    return series.astype(int).astype(str)
+
+
+def extract_clicked_mol_index(chart_event):
+    """Safely extract Molecule_Index from a Streamlit Plotly selection event."""
+    if chart_event is None:
+        return None
+    selection = getattr(chart_event, "selection", None)
+    if selection is None and isinstance(chart_event, dict):
+        selection = chart_event.get("selection")
+    if not selection:
+        return None
+    points = getattr(selection, "points", None)
+    if points is None and isinstance(selection, dict):
+        points = selection.get("points")
+    if not points:
+        return None
+    pt = points[0]
+    cd = pt.get("customdata") if isinstance(pt, dict) else getattr(pt, "customdata", None)
+    if cd is None:
+        return None
+    if isinstance(cd, (list, tuple, np.ndarray)):
+        return int(cd[0]) if len(cd) > 0 else None
+    try:
+        return int(cd)
+    except (TypeError, ValueError):
+        return None
+
+
+def compute_nearest_train_neighbors(mol_row, preds_df, top_k=3):
+    train_df = preds_df[preds_df["Split"] == "Train"].copy()
+    if train_df.empty:
+        return pd.DataFrame()
+
+    train_df = train_df[train_df["Molecule_Index"] != mol_row["Molecule_Index"]].reset_index(drop=True)
+    if train_df.empty:
+        return pd.DataFrame()
+
+    train_vals = train_df[DESC_COLS].astype(float)
+    mu = train_vals.mean()
+    sd = train_vals.std().replace(0, 1.0)
+
+    train_z = ((train_vals - mu) / sd).to_numpy(dtype=float)
+    query_z = ((mol_row[DESC_COLS].astype(float) - mu) / sd).to_numpy(dtype=float)
+    dists = np.sqrt(np.sum((train_z - query_z) ** 2, axis=1))
+
+    top_idx = np.argsort(dists)[:top_k]
+    neighbors = train_df.iloc[top_idx][
+        ["Compound ID", "Measured_logS", "Molecular Weight", "Number of Rings", "Number of Rotatable Bonds", "smiles"]
+    ].copy()
+    neighbors["Descriptor Dist"] = np.round(dists[top_idx], 2)
+
+    if RDKIT_AVAILABLE:
+        try:
+            query_mol = Chem.MolFromSmiles(str(mol_row["smiles"]))
+            if query_mol is not None:
+                q_fp = AllChem.GetMorganFingerprintAsBitVect(query_mol, 2, nBits=1024)
+                sims = []
+                for smi in neighbors["smiles"]:
+                    n_mol = Chem.MolFromSmiles(str(smi))
+                    if n_mol is not None:
+                        n_fp = AllChem.GetMorganFingerprintAsBitVect(n_mol, 2, nBits=1024)
+                        sims.append(round(float(DataStructs.TanimotoSimilarity(q_fp, n_fp)), 2))
+                    else:
+                        sims.append(np.nan)
+                neighbors["Tanimoto Sim"] = sims
+        except Exception:
+            pass
+
+    display_cols = [
+        "Compound ID",
+        "Measured_logS",
+        "Molecular Weight",
+        "Number of Rings",
+        "Number of Rotatable Bonds",
+        "Descriptor Dist",
+    ]
+    if "Tanimoto Sim" in neighbors.columns:
+        display_cols.append("Tanimoto Sim")
+
+    return neighbors[display_cols].rename(columns={
+        "Measured_logS": "Train Measured (log S)",
+        "Molecular Weight": "MW",
+        "Number of Rings": "Rings",
+        "Number of Rotatable Bonds": "Rot. Bonds",
+    })
+
+
+def diagnose_molecule(mol_row, neighbors_df):
+    abs_err = float(mol_row["Absolute_Error"])
+    signed_err = float(mol_row["Error (Pred - Actual)"])
+    meas = float(mol_row["Measured_logS"])
+    mw = float(mol_row["Molecular Weight"])
+    rings = int(mol_row["Number of Rings"])
+    rot_bonds = int(mol_row["Number of Rotatable Bonds"])
+    psa = float(mol_row["Polar Surface Area"])
+    smi = str(mol_row["smiles"])
+
+    notes = []
+    if abs_err <= 0.5:
+        notes.append("Accurate prediction (within ±0.5 log S).")
+        if -4.0 <= meas <= 0.0 and mw < 250:
+            notes.append("Falls in the model's core regime (moderate-to-soluble organic, MW < 250 g/mol).")
+    else:
+        direction = "overpredicted solubility" if signed_err > 0 else "underpredicted solubility"
+        notes.append(f"High error ({signed_err:+.2f} log S; model {direction}).")
+        if rot_bonds >= 15 and psa == 0:
+            notes.append("Ultra-long hydrophobic chain: sum pooling linearly accumulates carbon count and misses chain-folding plateaus.")
+        elif rings >= 4 or (mw > 350 and rings >= 2):
+            notes.append("Heavy polycyclic structure: 2D atom features omit 3D steric geometry and crystal-packing lattice energy.")
+        elif mw > 350:
+            notes.append("High molecular weight (>350 g/mol): larger structures are harder to capture from 2D atom counts alone.")
+        if meas > 0:
+            notes.append("Sparse highly soluble tail (>0 log S) with fewer training examples and strong polar hydration effects.")
+        elif meas < -6:
+            notes.append("Sparse very insoluble tail (<-6 log S) with fewer training examples.")
+        if "P" in smi:
+            notes.append("Organophosphate structure: most phosphorus compounds in the training split are insoluble pesticides.")
+        if smi.count("F") + smi.count("Cl") + smi.count("Br") >= 4:
+            notes.append("Heavily halogenated compound with strong electronic and packing effects.")
+
+    if not neighbors_df.empty:
+        min_dist = float(neighbors_df["Descriptor Dist"].min())
+        mean_nb_sol = float(neighbors_df["Train Measured (log S)"].mean())
+        if min_dist > 1.8:
+            notes.append(f"Extrapolation risk: closest training neighbor is {min_dist:.2f} SD away in descriptor space.")
+        elif abs_err > 1.0 and abs(mean_nb_sol - meas) > 2.0:
+            notes.append(f"Neighborhood shift: closest training compounds average {mean_nb_sol:.2f} log S vs. measured {meas:.2f} log S.")
+        elif min_dist < 0.5 and abs_err <= 0.5:
+            notes.append(f"Well-supported by training data (closest neighbor distance {min_dist:.2f} SD).")
+
+    return " ".join(notes)
+
+
+df = load_data()
+
+baseline_df = load_results("baseline_comparison.csv")
+architecture_df = load_results("gnn_architecture_comparison.csv")
+pooling_df = load_results("graphsage_pooling_comparison.csv")
+hidden_df = load_results("hidden_dimension_comparison.csv")
+layer_df = load_results("layer_comparison.csv")
+lr_df = load_results("learning_rate_comparison.csv")
+dropout_df = load_results("dropout_comparison.csv")
+split_comp_df = load_results("split_comparison.csv")
+final_df = load_results("final_model_results.csv")
+curves_df = load_results("final_training_curves.csv")
+mol_preds_df = load_results("molecule_predictions.csv")
+
+# Project overview and summary metrics
+with st.expander("Project Overview & Current Best Model Performance", expanded=False):
+    st.caption(
+        "ESOL aqueous solubility prediction (log S in mol/L) | "
+        "Input: 5 RDKit atom features | Training: Adam (lr = 0.001), Dropout = 0.2, 100 epochs (Best Epoch 97)"
+    )
+
+    total_col, train_col, val_col, test_col, seed_col = st.columns(5)
+    total_col.metric("Total Molecules", f"{len(df):,}" if not df.empty else "1,128")
+    train_col.metric("Training (70%)", "789")
+    val_col.metric("Validation (15%)", "169")
+    test_col.metric("Test (15%)", "170")
+    seed_col.metric("Random Seed", "42")
+
+    st.divider()
+    st.markdown("**Best Model Performance (GraphSAGE, Sum Pooling, 64 Hidden, 4 Layers)**")
+
+    if final_df is not None:
+        result = final_df.iloc[0]
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Test RMSE (log S)", f"{result['Test RMSE']:.4f}")
+        c2.metric("Test MAE (log S)", f"{result['Test MAE']:.4f}")
+        c3.metric("Test R²", f"{result['Test R2']:.4f}")
+        c4.metric("Within ±0.5 log S", f"{result['Accuracy ±0.5 (%)']:.2f}%")
+        c5.metric("Within ±1.0 log S", f"{result['Accuracy ±1.0 (%)']:.2f}%")
+    else:
+        st.info("Run `model_training.py` to generate `final_model_results.csv`.")
+TAB_LABELS = [
+    "Model & Hyperparameter Comparisons",
+    "Data Split & Training Curves",
+    "Errors by Solubility, Structure & Split",
+    "Molecule Inspector & Results",
 ]
 
 
-def set_seed(seed=SEED):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+def _go_to_tab(tab_label):
+    st.session_state["nav_target_tab"] = tab_label
 
 
-# ==========================================
-# MOLECULAR GRAPH CONVERSION
-# ==========================================
+def _open_in_tab4(mol_idx, compound_name):
+    st.session_state["tab4_pending_mol_idx"] = int(mol_idx)
+    st.session_state["nav_target_tab"] = TAB_LABELS[3]
+    st.session_state["tab4_from_tab3_mol"] = str(compound_name)
+    st.session_state["tab4_scroll_to_inspector"] = True
 
-def smiles_to_graph(smiles, target):
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None
 
-    # Atom features
-    atom_features = []
-    for atom in mol.GetAtoms():
-        atom_features.append([
-            atom.GetAtomicNum(),
-            atom.GetDegree(),
-            atom.GetFormalCharge(),
-            atom.GetTotalNumHs(),
-            int(atom.GetIsAromatic()),
-        ])
+_tabs_params = inspect.signature(st.tabs).parameters
+_TABS_SUPPORTS_STATE = "key" in _tabs_params and "on_change" in _tabs_params
 
-    x = torch.tensor(atom_features, dtype=torch.float)
+if "main_tabs" not in st.session_state:
+    st.session_state["main_tabs"] = TAB_LABELS[0]
 
-    # Bond connections (undirected)
-    edge_indices = []
-    for bond in mol.GetBonds():
-        i = bond.GetBeginAtomIdx()
-        j = bond.GetEndAtomIdx()
-        edge_indices.append([i, j])
-        edge_indices.append([j, i])
+_nav_target = st.session_state.pop("nav_target_tab", None)
+if _nav_target in TAB_LABELS:
+    st.session_state["main_tabs"] = _nav_target
 
-    if edge_indices:
-        edge_index = torch.tensor(edge_indices, dtype=torch.long).t().contiguous()
+if _TABS_SUPPORTS_STATE:
+    tab1, tab2, tab3, tab4 = st.tabs(
+        TAB_LABELS,
+        key="main_tabs",
+        on_change="rerun",
+    )
+    show_tab1 = show_tab2 = show_tab3 = show_tab4 = True
+else:
+    if hasattr(st, "segmented_control"):
+        _seg_kwargs = dict(
+            options=TAB_LABELS,
+            key="main_tabs",
+            label_visibility="collapsed",
+        )
+        if "width" in inspect.signature(st.segmented_control).parameters:
+            _seg_kwargs["width"] = "stretch"
+        _active_tab = st.segmented_control("Navigation", **_seg_kwargs)
     else:
-        edge_index = torch.empty((2, 0), dtype=torch.long)
-
-    y = torch.tensor([target], dtype=torch.float)
-    return Data(x=x, edge_index=edge_index, y=y)
-
-
-def create_graph_dataset(df, X_split, y_split):
-    graphs = []
-    for idx in X_split.index:
-        smiles = df.loc[idx, "smiles"]
-        target = y_split.loc[idx]
-        graph = smiles_to_graph(smiles, target)
-        if graph is not None:
-            graphs.append(graph)
-    return graphs
-
-
-# ==========================================
-# GNN ARCHITECTURES
-# ==========================================
-
-class GCN(torch.nn.Module):
-    def __init__(self, hidden_channels=64, dropout=0.2):
-        super().__init__()
-        self.conv1 = GCNConv(5, hidden_channels)
-        self.conv2 = GCNConv(hidden_channels, hidden_channels)
-        self.lin1 = Linear(hidden_channels, 32)
-        self.lin2 = Linear(32, 1)
-        self.dropout = dropout
-
-    def forward(self, data):
-        x, edge_index, batch = data.x, data.edge_index, data.batch
-        x = F.relu(self.conv1(x, edge_index))
-        x = F.dropout(x, p=self.dropout, training=self.training)
-        x = F.relu(self.conv2(x, edge_index))
-        x = global_mean_pool(x, batch)
-        x = F.relu(self.lin1(x))
-        x = F.dropout(x, p=self.dropout, training=self.training)
-        return self.lin2(x).view(-1)
-
-
-class GraphSAGE(torch.nn.Module):
-    def __init__(self, hidden_channels=64, dropout=0.2):
-        super().__init__()
-        self.conv1 = SAGEConv(5, hidden_channels)
-        self.conv2 = SAGEConv(hidden_channels, hidden_channels)
-        self.lin1 = Linear(hidden_channels, 32)
-        self.lin2 = Linear(32, 1)
-        self.dropout = dropout
-
-    def forward(self, data):
-        x, edge_index, batch = data.x, data.edge_index, data.batch
-        x = F.relu(self.conv1(x, edge_index))
-        x = F.dropout(x, p=self.dropout, training=self.training)
-        x = F.relu(self.conv2(x, edge_index))
-        x = global_mean_pool(x, batch)
-        x = F.relu(self.lin1(x))
-        x = F.dropout(x, p=self.dropout, training=self.training)
-        return self.lin2(x).view(-1)
-
-
-class GAT(torch.nn.Module):
-    def __init__(self, hidden_channels=64, dropout=0.2):
-        super().__init__()
-        self.conv1 = GATConv(5, hidden_channels, heads=1, concat=False)
-        self.conv2 = GATConv(hidden_channels, hidden_channels, heads=1, concat=False)
-        self.lin1 = Linear(hidden_channels, 32)
-        self.lin2 = Linear(32, 1)
-        self.dropout = dropout
-
-    def forward(self, data):
-        x, edge_index, batch = data.x, data.edge_index, data.batch
-        x = F.elu(self.conv1(x, edge_index))
-        x = F.dropout(x, p=self.dropout, training=self.training)
-        x = F.elu(self.conv2(x, edge_index))
-        x = global_mean_pool(x, batch)
-        x = F.relu(self.lin1(x))
-        x = F.dropout(x, p=self.dropout, training=self.training)
-        return self.lin2(x).view(-1)
-
-
-class GraphSAGEPooling(torch.nn.Module):
-    def __init__(self, pooling="mean", hidden_channels=64, dropout=0.2):
-        super().__init__()
-        self.conv1 = SAGEConv(5, hidden_channels)
-        self.conv2 = SAGEConv(hidden_channels, hidden_channels)
-        self.lin1 = Linear(hidden_channels, 32)
-        self.lin2 = Linear(32, 1)
-        self.dropout = dropout
-        self.pooling = pooling
-
-    def forward(self, data):
-        x, edge_index, batch = data.x, data.edge_index, data.batch
-        x = F.relu(self.conv1(x, edge_index))
-        x = F.dropout(x, p=self.dropout, training=self.training)
-        x = F.relu(self.conv2(x, edge_index))
-
-        if self.pooling == "mean":
-            x = global_mean_pool(x, batch)
-        elif self.pooling == "max":
-            x = global_max_pool(x, batch)
-        elif self.pooling == "sum":
-            x = global_add_pool(x, batch)
-
-        x = F.relu(self.lin1(x))
-        x = F.dropout(x, p=self.dropout, training=self.training)
-        return self.lin2(x).view(-1)
-
-
-class GraphSAGEFlexible(torch.nn.Module):
-    def __init__(self, num_layers=2, hidden_channels=64, dropout=0.2, pooling="sum"):
-        super().__init__()
-        self.convs = torch.nn.ModuleList()
-        self.convs.append(SAGEConv(5, hidden_channels))
-        for _ in range(num_layers - 1):
-            self.convs.append(SAGEConv(hidden_channels, hidden_channels))
-
-        self.lin1 = Linear(hidden_channels, 32)
-        self.lin2 = Linear(32, 1)
-        self.dropout = dropout
-        self.pooling = pooling
-
-    def forward(self, data):
-        x, edge_index, batch = data.x, data.edge_index, data.batch
-
-        for i, conv in enumerate(self.convs):
-            x = F.relu(conv(x, edge_index))
-            if i < len(self.convs) - 1:
-                x = F.dropout(x, p=self.dropout, training=self.training)
-
-        if self.pooling == "mean":
-            x = global_mean_pool(x, batch)
-        elif self.pooling == "max":
-            x = global_max_pool(x, batch)
-        elif self.pooling == "sum":
-            x = global_add_pool(x, batch)
-
-        x = F.relu(self.lin1(x))
-        x = F.dropout(x, p=self.dropout, training=self.training)
-        return self.lin2(x).view(-1)
-
-
-# ==========================================
-# TRAINING & EVALUATION HELPERS
-# ==========================================
-
-def train_one_epoch(model, loader, optimizer, criterion, device):
-    model.train()
-    total_loss = 0.0
-    for batch in loader:
-        batch = batch.to(device)
-        optimizer.zero_grad()
-        predictions = model(batch)
-        loss = criterion(predictions, batch.y.view(-1))
-        loss.backward()
-        optimizer.step()
-        total_loss += loss.item() * batch.num_graphs
-    return total_loss / len(loader.dataset)
-
-
-def evaluate_loss(model, loader, criterion, device):
-    model.eval()
-    total_loss = 0.0
-    with torch.no_grad():
-        for batch in loader:
-            batch = batch.to(device)
-            predictions = model(batch)
-            loss = criterion(predictions, batch.y.view(-1))
-            total_loss += loss.item() * batch.num_graphs
-    return total_loss / len(loader.dataset)
-
-
-def evaluate_metrics(model, loader, device):
-    model.eval()
-    actual, predicted = [], []
-    with torch.no_grad():
-        for batch in loader:
-            batch = batch.to(device)
-            predictions = model(batch)
-            actual.extend(batch.y.view(-1).cpu().numpy())
-            predicted.extend(predictions.cpu().numpy())
-
-    rmse = float(np.sqrt(mean_squared_error(actual, predicted)))
-    mae = float(mean_absolute_error(actual, predicted))
-    r2 = float(r2_score(actual, predicted))
-    return rmse, mae, r2, np.array(actual), np.array(predicted)
-
-
-def fit_model(model, train_loader, val_loader, lr, epochs, criterion, device):
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    best_val_loss = float("inf")
-    best_epoch = 0
-    best_state = None
-    train_losses, val_losses = [], []
-
-    for epoch in range(epochs):
-        train_loss = train_one_epoch(model, train_loader, optimizer, criterion, device)
-        val_loss = evaluate_loss(model, val_loader, criterion, device)
-        train_losses.append(train_loss)
-        val_losses.append(val_loss)
-
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            best_epoch = epoch + 1
-            best_state = copy.deepcopy(model.state_dict())
-
-    model.load_state_dict(best_state)
-    return best_state, best_epoch, best_val_loss, train_losses, val_losses
-
-
-def get_split_predictions(df, model, graphs, split_indices, split_name, device):
-    model.eval()
-    loader = DataLoader(graphs, batch_size=BATCH_SIZE, shuffle=False)
-    preds = []
-    with torch.no_grad():
-        for batch in loader:
-            batch = batch.to(device)
-            preds.extend(model(batch).cpu().numpy())
-
-    sub_df = df.loc[split_indices].copy()
-    sub_df["Molecule_Index"] = sub_df.index
-    sub_df["Split"] = split_name
-    sub_df["Measured_logS"] = sub_df[TARGET]
-    sub_df["Predicted_logS"] = preds
-    sub_df["Error (Pred - Actual)"] = sub_df["Predicted_logS"] - sub_df["Measured_logS"]
-    sub_df["Absolute_Error"] = sub_df["Error (Pred - Actual)"].abs()
-    return sub_df
-
-
-# ==========================================
-# MAIN PIPELINE
-# ==========================================
-
-def main():
-    set_seed(SEED)
-
-    # Paths (anchored to script directory, matching Task1_dashboard.py)
-    project_dir = Path(__file__).resolve().parent
-    data_path = project_dir / "Data" / "delaney-processed.csv"
-    artifact_dir = project_dir / "artifacts"
-    model_dir = artifact_dir / "models"
-    results_dir = artifact_dir / "results"
-    checkpoint_dir = artifact_dir / "checkpoints"
-
-    for folder in [model_dir, results_dir, checkpoint_dir]:
-        folder.mkdir(parents=True, exist_ok=True)
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    criterion = torch.nn.MSELoss()
-
-    print(f"Project directory: {project_dir}")
-    print(f"Dataset path:      {data_path}")
-    print(f"Device:            {device}")
-
-    # 1. Load dataset
-    if not data_path.exists():
-        raise FileNotFoundError(f"Dataset not found at {data_path}")
-
-    df = pd.read_csv(data_path)
-    print(f"Dataset loaded: shape={df.shape}, missing={df.isna().sum().sum()}, duplicates={df.duplicated().sum()}")
-
-    X = df[FEATURES].copy()
-    y = df[TARGET].copy()
-
-    # 2. Primary 70/15/15 split (Seed = 42)
-    X_train, X_temp, y_train, y_temp = train_test_split(X, y, test_size=0.30, random_state=SEED)
-    X_val, X_test, y_val, y_test = train_test_split(X_temp, y_temp, test_size=0.50, random_state=SEED)
-
-    train_graphs = create_graph_dataset(df, X_train, y_train)
-    val_graphs = create_graph_dataset(df, X_val, y_val)
-    test_graphs = create_graph_dataset(df, X_test, y_test)
-    print(f"Graphs created -> Train: {len(train_graphs)}, Val: {len(val_graphs)}, Test: {len(test_graphs)}")
-
-    train_loader = DataLoader(train_graphs, batch_size=BATCH_SIZE, shuffle=True)
-    val_loader = DataLoader(val_graphs, batch_size=BATCH_SIZE, shuffle=False)
-    test_loader = DataLoader(test_graphs, batch_size=BATCH_SIZE, shuffle=False)
-
-    # 3. Mean Baseline vs. Initial GCN Baseline
-    print("\n--- Step 1: Mean Baseline & GCN Baseline ---")
-    set_seed(SEED)
-    gcn_model = GCN(hidden_channels=64, dropout=0.2).to(device)
-    gcn_state, gcn_best_epoch, gcn_best_loss, gcn_train_losses, gcn_val_losses = fit_model(
-        gcn_model, train_loader, val_loader, LEARNING_RATE, EPOCHS, criterion, device
-    )
-    torch.save({
-        "model_state_dict": gcn_state,
-        "best_epoch": gcn_best_epoch,
-        "best_val_loss": gcn_best_loss,
-        "hidden_channels": 64,
-        "dropout": 0.2,
-        "learning_rate": LEARNING_RATE,
-    }, checkpoint_dir / "gcn_baseline.pt")
-
-    # Save GCN loss curve image
-    plt.figure(figsize=(9, 5))
-    plt.plot(gcn_train_losses, label="Training Loss")
-    plt.plot(gcn_val_losses, label="Validation Loss")
-    plt.xlabel("Epoch")
-    plt.ylabel("MSE Loss")
-    plt.title("GCN Training and Validation Loss")
-    plt.legend()
-    plt.grid(alpha=0.3)
-    plt.tight_layout()
-    plt.savefig(results_dir / "gcn_training_curve.png", dpi=150)
-    plt.close()
-
-    gcn_val_rmse, gcn_val_mae, _, _, _ = evaluate_metrics(gcn_model, val_loader, device)
-    pd.DataFrame([{
-        "Model": "GCN",
-        "Architecture": "2-layer GCN",
-        "Hidden Channels": 64,
-        "Pooling": "Global Mean",
-        "Dropout": 0.2,
-        "Learning Rate": LEARNING_RATE,
-        "Best Epoch": gcn_best_epoch,
-        "Validation RMSE": gcn_val_rmse,
-        "Validation MAE": gcn_val_mae,
-    }]).to_csv(results_dir / "gcn_baseline_results.csv", index=False)
-
-    baseline_preds = np.full(len(y_val), y_train.mean())
-    baseline_rmse = float(np.sqrt(mean_squared_error(y_val, baseline_preds)))
-    baseline_mae = float(mean_absolute_error(y_val, baseline_preds))
-
-    comparison_df = pd.DataFrame([
-        {"Model": "Mean Baseline", "Validation RMSE": baseline_rmse, "Validation MAE": baseline_mae},
-        {"Model": "GCN", "Validation RMSE": gcn_val_rmse, "Validation MAE": gcn_val_mae},
-    ])
-    comparison_df.to_csv(results_dir / "baseline_comparison.csv", index=False)
-    print(comparison_df.to_string(index=False))
-
-    # 4. Architecture Comparison (GCN vs. GraphSAGE vs. GAT)
-    print("\n--- Step 2: Architecture Comparison (GCN vs. GraphSAGE vs. GAT) ---")
-    set_seed(SEED)
-    sage_model = GraphSAGE(hidden_channels=64, dropout=0.2).to(device)
-    sage_state, sage_best_epoch, sage_best_loss, _, _ = fit_model(
-        sage_model, train_loader, val_loader, LEARNING_RATE, EPOCHS, criterion, device
-    )
-    torch.save({
-        "model_state_dict": sage_state,
-        "best_epoch": sage_best_epoch,
-        "best_val_loss": sage_best_loss,
-        "hidden_channels": 64,
-        "dropout": 0.2,
-        "learning_rate": LEARNING_RATE,
-    }, checkpoint_dir / "graphsage_baseline.pt")
-    sage_val_rmse, sage_val_mae, _, _, _ = evaluate_metrics(sage_model, val_loader, device)
-
-    set_seed(SEED)
-    gat_model = GAT(hidden_channels=64, dropout=0.2).to(device)
-    gat_state, gat_best_epoch, gat_best_loss, _, _ = fit_model(
-        gat_model, train_loader, val_loader, LEARNING_RATE, EPOCHS, criterion, device
-    )
-    torch.save({
-        "model_state_dict": gat_state,
-        "best_epoch": gat_best_epoch,
-        "best_val_loss": gat_best_loss,
-        "hidden_channels": 64,
-        "dropout": 0.2,
-        "learning_rate": LEARNING_RATE,
-    }, checkpoint_dir / "gat_baseline.pt")
-    gat_val_rmse, gat_val_mae, _, _, _ = evaluate_metrics(gat_model, val_loader, device)
-
-    arch_df = pd.DataFrame([
-        {"Model": "GCN", "Validation RMSE": gcn_val_rmse, "Validation MAE": gcn_val_mae, "Best Epoch": gcn_best_epoch},
-        {"Model": "GraphSAGE", "Validation RMSE": sage_val_rmse, "Validation MAE": sage_val_mae, "Best Epoch": sage_best_epoch},
-        {"Model": "GAT", "Validation RMSE": gat_val_rmse, "Validation MAE": gat_val_mae, "Best Epoch": gat_best_epoch},
-    ])
-    arch_df.to_csv(results_dir / "gnn_architecture_comparison.csv", index=False)
-    print(arch_df.to_string(index=False))
-
-    # 5. Pooling Comparison (Mean vs. Max vs. Sum)
-    print("\n--- Step 3: GraphSAGE Pooling Comparison ---")
-    pooling_results = []
-    sum_best_state = None
-    for pooling_method in ["mean", "max", "sum"]:
-        set_seed(SEED)
-        p_model = GraphSAGEPooling(pooling=pooling_method, hidden_channels=64, dropout=0.2).to(device)
-        p_state, p_epoch, _, _, _ = fit_model(
-            p_model, train_loader, val_loader, LEARNING_RATE, EPOCHS, criterion, device
+        _active_tab = st.radio(
+            "Navigation",
+            options=TAB_LABELS,
+            key="main_tabs",
+            horizontal=True,
+            label_visibility="collapsed",
         )
-        rmse, mae, r2, _, _ = evaluate_metrics(p_model, val_loader, device)
-        pooling_results.append({
-            "Pooling": pooling_method,
-            "Best Epoch": p_epoch,
-            "Validation RMSE": rmse,
-            "Validation MAE": mae,
-            "Validation R2": r2,
-        })
-        if pooling_method == "sum":
-            sum_best_state = p_state
+    if _active_tab is None:
+        _active_tab = TAB_LABELS[0]
+    tab1 = tab2 = tab3 = tab4 = contextlib.nullcontext()
+    show_tab1 = _active_tab == TAB_LABELS[0]
+    show_tab2 = _active_tab == TAB_LABELS[1]
+    show_tab3 = _active_tab == TAB_LABELS[2]
+    show_tab4 = _active_tab == TAB_LABELS[3]
 
-    pooling_df = pd.DataFrame(pooling_results)
-    pooling_df.to_csv(results_dir / "graphsage_pooling_comparison.csv", index=False)
-    print(pooling_df.to_string(index=False))
+# Tab 1: Model architecture, pooling, and hyperparameter comparisons
+with tab1:
+    if show_tab1:
+        ctrl_col, ref_col, _ = st.columns([1.0, 1.1, 1.8])
+        with ctrl_col:
+            selected_metric = st.selectbox(
+                "Evaluation Metric (log S):",
+                options=["Validation RMSE", "Validation MAE"],
+                index=0,
+                key="global_tab1_metric",
+            )
+        with ref_col:
+            st.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
+            show_mean_ref = st.checkbox(
+                "Overlay Mean Baseline Reference Line",
+                value=False,
+                key="tab1_show_mean_ref",
+            )
 
-    sum_row = pooling_df[pooling_df["Pooling"] == "sum"].iloc[0]
-    torch.save({
-        "model_state_dict": sum_best_state,
-        "architecture": "GraphSAGE",
-        "pooling": "sum",
-        "hidden_channels": 64,
-        "dropout": 0.2,
-        "best_epoch": int(sum_row["Best Epoch"]),
-        "validation_rmse": float(sum_row["Validation RMSE"]),
-        "validation_mae": float(sum_row["Validation MAE"]),
-        "validation_r2": float(sum_row["Validation R2"]),
-    }, checkpoint_dir / "graphsage_sum_best.pt")
+        mean_ref_line = None
+        if show_mean_ref and baseline_df is not None and not baseline_df.empty:
+            mean_rows = baseline_df[baseline_df["Model"] == "Mean Baseline"]
+            if not mean_rows.empty and selected_metric in mean_rows.columns:
+                ref_val = float(mean_rows[selected_metric].iloc[0])
+                mean_ref_line = (ref_val, f"Mean Baseline ({ref_val:.4f})")
 
-    # 6. Hidden Dimension Comparison (64 vs. 128)
-    print("\n--- Step 4: Hidden Dimension Comparison ---")
-    hidden_results = []
-    for hidden_size in [64, 128]:
-        set_seed(SEED)
-        h_model = GraphSAGEPooling(pooling="sum", hidden_channels=hidden_size, dropout=0.2).to(device)
-        _, h_epoch, _, _, _ = fit_model(
-            h_model, train_loader, val_loader, LEARNING_RATE, EPOCHS, criterion, device
-        )
-        rmse, mae, r2, _, _ = evaluate_metrics(h_model, val_loader, device)
-        hidden_results.append({
-            "Hidden Channels": hidden_size,
-            "Best Epoch": h_epoch,
-            "Validation RMSE": rmse,
-            "Validation MAE": mae,
-            "Validation R2": r2,
-        })
+        # Row 1: Architecture & Pooling
+        col_a, col_b = st.columns(2, gap="medium")
 
-    hidden_df = pd.DataFrame(hidden_results)
-    hidden_df.to_csv(results_dir / "hidden_dimension_comparison.csv", index=False)
-    print(hidden_df.to_string(index=False))
+        with col_a:
+            with st.container(border=True):
+                if architecture_df is not None:
+                    render_metric_bar(
+                        architecture_df, "Model", selected_metric,
+                        "1. GNN Architecture (GCN vs GraphSAGE vs GAT)",
+                        "GNN Architecture",
+                        palette=["#64748B", "#14B8A6", "#8B5CF6"],
+                        height=230,
+                        ref_line=mean_ref_line,
+                    )
+                else:
+                    st.warning("`gnn_architecture_comparison.csv` not found.")
 
-    # 7. Number of Layers Comparison (2 vs. 3 vs. 4)
-    print("\n--- Step 5: Number of Layers Comparison ---")
-    layer_results = []
-    for num_layers in [2, 3, 4]:
-        set_seed(SEED)
-        l_model = GraphSAGEFlexible(
-            num_layers=num_layers, hidden_channels=64, dropout=0.2, pooling="sum"
-        ).to(device)
-        _, l_epoch, _, _, _ = fit_model(
-            l_model, train_loader, val_loader, LEARNING_RATE, EPOCHS, criterion, device
-        )
-        rmse, mae, r2, _, _ = evaluate_metrics(l_model, val_loader, device)
-        layer_results.append({
-            "Layers": num_layers,
-            "Best Epoch": l_epoch,
-            "Validation RMSE": rmse,
-            "Validation MAE": mae,
-            "Validation R2": r2,
-        })
+        with col_b:
+            with st.container(border=True):
+                if pooling_df is not None:
+                    render_metric_bar(
+                        pooling_df, "Pooling", selected_metric,
+                        "2. GraphSAGE Pooling (Mean vs Max vs Sum)",
+                        "Pooling Method",
+                        palette=["#F59E0B", "#FB7185", "#10B981"],
+                        height=230,
+                    )
+                else:
+                    st.warning("`graphsage_pooling_comparison.csv` not found.")
 
-    layer_df = pd.DataFrame(layer_results)
-    layer_df.to_csv(results_dir / "layer_comparison.csv", index=False)
-    print(layer_df.to_string(index=False))
+        # Row 2: Hyperparameter Sensitivity
+        col_c, col_d = st.columns(2, gap="medium")
 
-    # 8. Learning Rate Comparison (0.0005 vs. 0.001 vs. 0.005)
-    print("\n--- Step 6: Learning Rate Comparison ---")
-    lr_results = []
-    for lr_val in [0.0005, 0.001, 0.005]:
-        set_seed(SEED)
-        lr_model = GraphSAGEPooling(pooling="sum", hidden_channels=64, dropout=0.2).to(device)
-        _, lr_epoch, _, _, _ = fit_model(
-            lr_model, train_loader, val_loader, lr_val, EPOCHS, criterion, device
-        )
-        rmse, mae, r2, _, _ = evaluate_metrics(lr_model, val_loader, device)
-        lr_results.append({
-            "Learning Rate": lr_val,
-            "Best Epoch": lr_epoch,
-            "Validation RMSE": rmse,
-            "Validation MAE": mae,
-            "Validation R2": r2,
-        })
+        with col_c:
+            with st.container(border=True):
+                if layer_df is not None:
+                    render_metric_bar(
+                        layer_df, "Layers", selected_metric,
+                        "3. Message-Passing Depth (2 vs 3 vs 4 Layers)",
+                        "Number of Layers",
+                        palette=["#818CF8", "#38BDF8", "#06B6D4"],
+                        height=230,
+                        as_str=True,
+                    )
+                else:
+                    st.info("Run `model_training.py` to generate `layer_comparison.csv`.")
 
-    lr_df = pd.DataFrame(lr_results)
-    lr_df.to_csv(results_dir / "learning_rate_comparison.csv", index=False)
-    print(lr_df.to_string(index=False))
+        with col_d:
+            with st.container(border=True):
+                if lr_df is not None:
+                    render_metric_bar(
+                        lr_df, "Learning Rate", selected_metric,
+                        "4. Adam Learning Rate (0.0005 vs 0.001 vs 0.005)",
+                        "Learning Rate",
+                        palette=["#C084FC", "#F472B6", "#FBBF24"],
+                        height=230,
+                        as_str=True,
+                    )
+                else:
+                    st.info("Run `model_training.py` to generate `learning_rate_comparison.csv`.")
 
-    # 9. Dropout Comparison (0.0 vs. 0.2 vs. 0.4)
-    print("\n--- Step 7: Dropout Comparison ---")
-    dropout_results = []
-    for drop_val in [0.0, 0.2, 0.4]:
-        set_seed(SEED)
-        d_model = GraphSAGEPooling(pooling="sum", hidden_channels=64, dropout=drop_val).to(device)
-        _, d_epoch, _, _, _ = fit_model(
-            d_model, train_loader, val_loader, LEARNING_RATE, EPOCHS, criterion, device
-        )
-        rmse, mae, r2, _, _ = evaluate_metrics(d_model, val_loader, device)
-        dropout_results.append({
-            "Dropout": drop_val,
-            "Best Epoch": d_epoch,
-            "Validation RMSE": rmse,
-            "Validation MAE": mae,
-            "Validation R2": r2,
-        })
+# Tab 2: Split comparison and training curves
+# Tab 2: Split comparison and training curves
+with tab2:
+    if show_tab2:
+        col_s1, col_s2 = st.columns([1.15, 1], gap="medium")
 
-    dropout_df = pd.DataFrame(dropout_results)
-    dropout_df.to_csv(results_dir / "dropout_comparison.csv", index=False)
-    print(dropout_df.to_string(index=False))
-
-    # 10. Final Reproducible Model Training (4-Layer GraphSAGE + Sum Pooling)
-    print("\n--- Step 8: Final 4-Layer GraphSAGE Model Training ---")
-    best_hidden = int(hidden_df.loc[hidden_df["Validation RMSE"].idxmin(), "Hidden Channels"])
-    print(f"Selected Hidden Channels: {best_hidden} | Selected Layers: {BEST_LAYERS}")
-
-    set_seed(SEED)
-    final_model = GraphSAGEFlexible(
-        num_layers=BEST_LAYERS,
-        pooling="sum",
-        hidden_channels=best_hidden,
-        dropout=0.2,
-    ).to(device)
-
-    final_state, best_final_epoch, best_final_loss, final_train_losses, final_val_losses = fit_model(
-        final_model, train_loader, val_loader, LEARNING_RATE, EPOCHS, criterion, device
-    )
-
-    torch.save({
-        "model_state_dict": final_state,
-        "architecture": "GraphSAGE",
-        "num_layers": BEST_LAYERS,
-        "pooling": "sum",
-        "hidden_channels": best_hidden,
-        "dropout": 0.2,
-        "learning_rate": LEARNING_RATE,
-        "best_epoch": best_final_epoch,
-        "best_validation_mse": best_final_loss,
-    }, checkpoint_dir / "final_graphsage_model.pt")
-
-    # Evaluate final model on held-out Test set
-    test_rmse, test_mae, test_r2, test_actual, test_predicted = evaluate_metrics(
-        final_model, test_loader, device
-    )
-    errors = np.abs(test_actual - test_predicted)
-    acc_05 = float(np.mean(errors <= 0.5) * 100)
-    acc_10 = float(np.mean(errors <= 1.0) * 100)
-    acc_15 = float(np.mean(errors <= 1.5) * 100)
-    acc_20 = float(np.mean(errors <= 2.0) * 100)
-
-    print("FINAL TEST RESULTS")
-    print("==================")
-    print(f"Best Epoch:         {best_final_epoch}")
-    print(f"Best Val RMSE:      {np.sqrt(best_final_loss):.4f} log S")
-    print(f"Test RMSE:          {test_rmse:.4f} log S")
-    print(f"Test MAE:           {test_mae:.4f} log S")
-    print(f"Test R2:            {test_r2:.4f}")
-    print(f"Within ±0.5 log S:  {acc_05:.2f}%")
-    print(f"Within ±1.0 log S:  {acc_10:.2f}%")
-    print(f"Within ±1.5 log S:  {acc_15:.2f}%")
-    print(f"Within ±2.0 log S:  {acc_20:.2f}%")
-
-    final_results_df = pd.DataFrame([{
-        "Model": f"GraphSAGE ({BEST_LAYERS}-layer)",
-        "Test RMSE": test_rmse,
-        "Test MAE": test_mae,
-        "Test R2": test_r2,
-        "Accuracy ±0.5 (%)": acc_05,
-        "Accuracy ±1.0 (%)": acc_10,
-        "Accuracy ±1.5 (%)": acc_15,
-        "Accuracy ±2.0 (%)": acc_20,
-    }])
-    final_results_df.to_csv(results_dir / "final_model_results.csv", index=False)
-
-    # Export training curves
-    curves_df = pd.DataFrame({
-        "Epoch": range(1, len(final_train_losses) + 1),
-        "Train_MSE": final_train_losses,
-        "Validation_MSE": final_val_losses,
-        "Train_RMSE": np.sqrt(final_train_losses),
-        "Validation_RMSE": np.sqrt(final_val_losses),
-    })
-    curves_df.to_csv(results_dir / "final_training_curves.csv", index=False)
-
-    # Export molecule-level predictions & split IDs
-    mol_predictions_df = pd.concat([
-        get_split_predictions(df, final_model, train_graphs, X_train.index, "Train", device),
-        get_split_predictions(df, final_model, val_graphs, X_val.index, "Validation", device),
-        get_split_predictions(df, final_model, test_graphs, X_test.index, "Test", device),
-    ], ignore_index=True)
-
-    mol_predictions_df.to_csv(results_dir / "molecule_predictions.csv", index=False)
-    mol_predictions_df[["Molecule_Index", "Compound ID", "smiles", "Split"]].to_csv(
-        results_dir / "split_ids.csv", index=False
-    )
-
-    # 11. Split Investigation (Separating Split Effects from Model Changes)
-    print("\n--- Step 9: Split Investigation ---")
-    split_configs = [
-        {"Split_Name": "70/15/15 (Seed 42)", "test_temp": 0.30, "seed": 42},
-        {"Split_Name": "70/15/15 (Seed 100)", "test_temp": 0.30, "seed": 100},
-        {"Split_Name": "80/10/10 (Seed 42)", "test_temp": 0.20, "seed": 42},
-    ]
-
-    split_comparison_rows = []
-    for cfg in split_configs:
-        s_name = cfg["Split_Name"]
-        s_seed = cfg["seed"]
-        t_size = cfg["test_temp"]
-
-        X_tr, X_tmp, y_tr, y_tmp = train_test_split(X, y, test_size=t_size, random_state=s_seed)
-        X_va, X_te, y_va, y_te = train_test_split(X_tmp, y_tmp, test_size=0.50, random_state=s_seed)
-
-        tr_graphs = create_graph_dataset(df, X_tr, y_tr)
-        va_graphs = create_graph_dataset(df, X_va, y_va)
-        te_graphs = create_graph_dataset(df, X_te, y_te)
-
-        tr_loader = DataLoader(tr_graphs, batch_size=BATCH_SIZE, shuffle=True)
-        va_loader = DataLoader(va_graphs, batch_size=BATCH_SIZE, shuffle=False)
-        te_loader = DataLoader(te_graphs, batch_size=BATCH_SIZE, shuffle=False)
-
-        for model_label in ["GCN (Mean Pool)", "GraphSAGE (Sum Pool)"]:
-            set_seed(SEED)
-            if model_label == "GCN (Mean Pool)":
-                m = GCN(hidden_channels=64, dropout=0.2).to(device)
+        with col_s1:
+            st.subheader("Split Effects vs. Model Changes")
+            st.caption(
+                "GCN (Mean Pool) vs. 4-layer GraphSAGE (Sum Pool) across different random seeds and split ratios."
+            )
+            if split_comp_df is not None:
+                split_metric = st.selectbox(
+                    "Split Evaluation Metric",
+                    [
+                        "Validation RMSE (log S)",
+                        "Validation MAE (log S)",
+                        "Test RMSE (log S)",
+                        "Test MAE (log S)",
+                    ],
+                    key="split_eval_metric",
+                )
+                fig_split = px.bar(
+                    split_comp_df,
+                    x="Split Setting",
+                    y=split_metric,
+                    color="Model",
+                    barmode="group",
+                    text_auto=".4f",
+                    color_discrete_sequence=["#64748B", "#14B8A6"],
+                    title="Model Comparison Within Each Data Split",
+                )
+                fig_split.update_traces(textposition="outside", cliponaxis=False)
+                fig_split.update_layout(
+                    title=dict(
+                        text="Model Comparison Within Each Data Split",
+                        font=dict(size=14),
+                        x=0.0,
+                        xanchor="left",
+                    ),
+                    height=275,
+                    bargap=0.32,
+                    bargroupgap=0.1,
+                    margin=dict(l=12, r=12, t=56, b=28),
+                    paper_bgcolor="rgba(0, 0, 0, 0)",
+                    plot_bgcolor="rgba(0, 0, 0, 0)",
+                    yaxis_title=split_metric.replace(" (log S)", ""),
+                    xaxis_title="",
+                    yaxis=dict(
+                        range=[0, float(split_comp_df[split_metric].max()) * 1.22],
+                        gridcolor="rgba(148, 163, 184, 0.16)",
+                    ),
+                    legend=dict(
+                        title="",
+                        orientation="h",
+                        yanchor="bottom",
+                        y=1.01,
+                        xanchor="right",
+                        x=1,
+                    ),
+                )
+                st.plotly_chart(
+                    fig_split,
+                    use_container_width=True,
+                    config={"displayModeBar": False},
+                )
+                st.dataframe(split_comp_df, use_container_width=True, hide_index=True, height=215)
             else:
-                m = GraphSAGEFlexible(
-                    num_layers=BEST_LAYERS, pooling="sum", hidden_channels=64, dropout=0.2
-                ).to(device)
+                st.info("Run `model_training.py` to generate `split_comparison.csv`.")
 
-            fit_model(m, tr_loader, va_loader, LEARNING_RATE, EPOCHS, criterion, device)
-            v_rmse, v_mae, _, _, _ = evaluate_metrics(m, va_loader, device)
-            t_rmse, t_mae, t_r2, _, _ = evaluate_metrics(m, te_loader, device)
+        with col_s2:
+            st.subheader("Training & Validation Curves")
+            st.caption("100 epochs (Seed 42) for the selected 4-layer GraphSAGE (Sum Pool) model.")
+            if curves_df is not None:
+                loss_unit = st.radio(
+                    "Loss Scale",
+                    ["RMSE (log S)", "MSE (log S²)"],
+                    horizontal=True,
+                )
+                y_cols = (
+                    ["Train_RMSE", "Validation_RMSE"]
+                    if "RMSE" in loss_unit
+                    else ["Train_MSE", "Validation_MSE"]
+                )
+                best_row = curves_df.loc[curves_df["Validation_RMSE"].idxmin()]
 
-            split_comparison_rows.append({
-                "Split Setting": s_name,
-                "Model": model_label,
-                "Train Size": len(tr_graphs),
-                "Val Size": len(va_graphs),
-                "Test Size": len(te_graphs),
-                "Validation RMSE (log S)": v_rmse,
-                "Validation MAE (log S)": v_mae,
-                "Test RMSE (log S)": t_rmse,
-                "Test MAE (log S)": t_mae,
-                "Test R2": t_r2,
-            })
+                fig_curve = go.Figure()
+                fig_curve.add_trace(go.Scatter(
+                    x=curves_df["Epoch"],
+                    y=curves_df[y_cols[0]],
+                    mode="lines",
+                    name="Train",
+                    line=dict(color="#38BDF8", width=2),
+                ))
+                fig_curve.add_trace(go.Scatter(
+                    x=curves_df["Epoch"],
+                    y=curves_df[y_cols[1]],
+                    mode="lines",
+                    name="Validation",
+                    line=dict(color="#F59E0B", width=2),
+                ))
+                fig_curve.add_vline(
+                    x=int(best_row["Epoch"]),
+                    line_dash="dash",
+                    line_color="#10B981",
+                    annotation_text=f"Best Epoch ({int(best_row['Epoch'])})",
+                    annotation_position="top left",
+                )
+                fig_curve.update_layout(
+                    title=dict(
+                        text=f"Training vs. Validation {loss_unit}",
+                        font=dict(size=14),
+                        x=0.0,
+                        xanchor="left",
+                    ),
+                    xaxis_title="Epoch",
+                    yaxis_title="RMSE" if "RMSE" in loss_unit else "MSE",
+                    height=310,
+                    margin=dict(l=12, r=12, t=56, b=32),
+                    paper_bgcolor="rgba(0, 0, 0, 0)",
+                    plot_bgcolor="rgba(0, 0, 0, 0)",
+                    xaxis=dict(showgrid=False),
+                    yaxis=dict(gridcolor="rgba(148, 163, 184, 0.16)"),
+                    legend=dict(
+                        orientation="h",
+                        yanchor="bottom",
+                        y=1.01,
+                        xanchor="right",
+                        x=1,
+                    ),
+                )
+                st.plotly_chart(
+                    fig_curve,
+                    use_container_width=True,
+                    config={"displayModeBar": False},
+                )
+            else:
+                st.warning("`final_training_curves.csv` not found. Run `model_training.py` first.")
+# Tab 3: Interactive error analysis by solubility, structure, and split
+# Tab 3: Interactive error analysis by solubility, structure, and split
+with tab3:
+    if show_tab3:
+        if mol_preds_df is not None:
+            min_sol_all = float(np.floor(mol_preds_df["Measured_logS"].min()))
+            max_sol_all = float(np.ceil(mol_preds_df["Measured_logS"].max()))
+            max_err_all = float(np.ceil(mol_preds_df["Absolute_Error"].max() * 10) / 10)
 
-    split_comp_df = pd.DataFrame(split_comparison_rows)
-    split_comp_df.to_csv(results_dir / "split_comparison.csv", index=False)
-    print(split_comp_df.to_string(index=False))
-    print("\nAll training runs, checkpoints, and dashboard CSVs saved successfully!")
+            def _reset_tab3_filters(sol_min, sol_max):
+                default_splits = ["Train", "Validation", "Test"]
+                st.session_state["tab3_splits"] = default_splits
+                st.session_state["tab3_sol_range"] = (sol_min, sol_max)
+                st.session_state["tab3_err_thresh"] = 0.0
+                st.session_state["_saved_tab3_splits"] = default_splits
+                st.session_state["_saved_tab3_sol_range"] = (sol_min, sol_max)
+                st.session_state["_saved_tab3_err_thresh"] = 0.0
+                st.session_state["tab3_active_idx"] = None
 
+            saved_splits = st.session_state.get("_saved_tab3_splits", ["Train", "Validation", "Test"])
+            saved_sol = st.session_state.get("_saved_tab3_sol_range", (min_sol_all, max_sol_all))
+            saved_err = st.session_state.get("_saved_tab3_err_thresh", 0.0)
 
-if __name__ == "__main__":
-    main()
+            # Compact unified filter + live KPI card
+            with st.container(border=True):
+                f1, f2, f3, f4 = st.columns([1.35, 1.3, 1.05, 0.55], gap="medium")
+                with f1:
+                    selected_splits = st.multiselect(
+                        "Dataset Split:",
+                        options=["Train", "Validation", "Test"],
+                        default=saved_splits,
+                        key="tab3_splits",
+                    )
+                with f2:
+                    sol_range = st.slider(
+                        "Measured Solubility Range (log S):",
+                        min_value=min_sol_all,
+                        max_value=max_sol_all,
+                        value=saved_sol,
+                        step=0.5,
+                        key="tab3_sol_range",
+                    )
+                with f3:
+                    min_abs_err = st.slider(
+                        "Minimum |Error| Filter (log S):",
+                        min_value=0.0,
+                        max_value=max_err_all,
+                        value=saved_err,
+                        step=0.25,
+                        key="tab3_err_thresh",
+                    )
+                with f4:
+                    st.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
+                    st.button(
+                        "Reset",
+                        key="tab3_reset_btn",
+                        use_container_width=True,
+                        on_click=_reset_tab3_filters,
+                        args=(min_sol_all, max_sol_all),
+                    )
+
+                st.session_state["_saved_tab3_splits"] = selected_splits
+                st.session_state["_saved_tab3_sol_range"] = sol_range
+                st.session_state["_saved_tab3_err_thresh"] = min_abs_err
+
+                filtered_preds = mol_preds_df[
+                    (mol_preds_df["Split"].isin(selected_splits))
+                    & (mol_preds_df["Measured_logS"].between(sol_range[0], sol_range[1]))
+                    & (mol_preds_df["Absolute_Error"] >= min_abs_err)
+                ].copy()
+
+                if not filtered_preds.empty:
+                    sub_rmse = float(np.sqrt(np.mean(filtered_preds["Error (Pred - Actual)"] ** 2)))
+                    sub_mae = float(filtered_preds["Absolute_Error"].mean())
+                    sub_acc10 = float((filtered_preds["Absolute_Error"] <= 1.0).mean() * 100)
+                    sub_max_err = float(filtered_preds["Absolute_Error"].max())
+
+                    k1, k2, k3, k4, k5 = st.columns(5)
+                    k1.metric("Molecules Shown", f"{len(filtered_preds):,} / {len(mol_preds_df):,}")
+                    k2.metric("Filtered RMSE", f"{sub_rmse:.4f}")
+                    k3.metric("Filtered MAE", f"{sub_mae:.4f}")
+                    k4.metric("Within ±1.0 log S", f"{sub_acc10:.1f}%")
+                    k5.metric("Max |Error|", f"{sub_max_err:.3f}")
+
+            if filtered_preds.empty:
+                st.warning("No molecules match the current filter combination. Click Reset or widen the sliders.")
+            else:
+                # Row 1: Parity Plot & Split Distribution (aligned bordered cards)
+                row1_c1, row1_c2 = st.columns(2, gap="medium")
+
+                with row1_c1:
+                    with st.container(border=True):
+                        hdr_a1, hdr_a2 = st.columns([2.2, 1.0])
+                        with hdr_a1:
+                            st.markdown("**A. Predicted vs. Measured Solubility** *(click point to inspect)*")
+                        with hdr_a2:
+                            show_tol_band = st.checkbox("±1.0 log S band", value=True, key="tab3_tol_band")
+
+                        min_val = float(
+                            min(filtered_preds["Measured_logS"].min(), filtered_preds["Predicted_logS"].min())
+                        ) - 0.5
+                        max_val = float(
+                            max(filtered_preds["Measured_logS"].max(), filtered_preds["Predicted_logS"].max())
+                        ) + 0.5
+
+                        fig_parity = px.scatter(
+                            filtered_preds,
+                            x="Measured_logS",
+                            y="Predicted_logS",
+                            color="Split",
+                            color_discrete_map=SPLIT_COLORS,
+                            hover_name="Compound ID",
+                            hover_data={
+                                "smiles": True,
+                                "Absolute_Error": ":.3f",
+                                "Molecular Weight": ":.1f",
+                                "Molecule_Index": False,
+                            },
+                            custom_data=["Molecule_Index"],
+                            opacity=0.78,
+                            template="plotly_white",
+                        )
+                        if show_tol_band:
+                            fig_parity.add_trace(go.Scatter(
+                                x=[min_val, max_val, max_val, min_val],
+                                y=[min_val + 1.0, max_val + 1.0, max_val - 1.0, min_val - 1.0],
+                                mode="lines",
+                                fill="toself",
+                                fillcolor="rgba(148, 163, 184, 0.14)",
+                                line=dict(width=0),
+                                hoverinfo="skip",
+                                name="±1.0 Band",
+                            ))
+                        fig_parity.add_trace(go.Scatter(
+                            x=[min_val, max_val],
+                            y=[min_val, max_val],
+                            mode="lines",
+                            line=dict(dash="dash", color="#888888", width=1.8),
+                            hoverinfo="skip",
+                            name="Ideal (y=x)",
+                        ))
+                        fig_parity.update_layout(
+                            height=295,
+                            margin=dict(l=12, r=12, t=34, b=34),
+                            paper_bgcolor="rgba(0, 0, 0, 0)",
+                            plot_bgcolor="rgba(0, 0, 0, 0)",
+                            xaxis_title="Measured Solubility (log S)",
+                            yaxis_title="Predicted Solubility",
+                            xaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                            yaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                            legend=dict(
+                                title="",
+                                orientation="h",
+                                yanchor="bottom",
+                                y=1.02,
+                                xanchor="right",
+                                x=1,
+                                font=dict(size=11),
+                            ),
+                        )
+                        parity_event = st.plotly_chart(
+                            fig_parity,
+                            use_container_width=True,
+                            on_select="rerun",
+                            selection_mode="points",
+                            key="tab3_parity_chart",
+                            config={"displayModeBar": False},
+                        )
+
+                with row1_c2:
+                    with st.container(border=True):
+                        st.markdown("**B. Error Distribution Across Splits**")
+
+                        fig_box = px.box(
+                            filtered_preds,
+                            x="Split",
+                            y="Absolute_Error",
+                            color="Split",
+                            color_discrete_map=SPLIT_COLORS,
+                            points="outliers",
+                            hover_name="Compound ID",
+                            template="plotly_white",
+                        )
+                        fig_box.update_layout(
+                            height=310,
+                            margin=dict(l=12, r=12, t=34, b=34),
+                            paper_bgcolor="rgba(0, 0, 0, 0)",
+                            plot_bgcolor="rgba(0, 0, 0, 0)",
+                            xaxis_title="Dataset Split",
+                            yaxis_title="Absolute Error",
+                            xaxis=dict(showgrid=False),
+                            yaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                            showlegend=False,
+                        )
+                        st.plotly_chart(
+                            fig_box,
+                            use_container_width=True,
+                            config={"displayModeBar": False},
+                        )
+
+                # Row 2: Solubility Regimes & Molecular Characteristics (aligned bordered cards)
+                row2_c1, row2_c2 = st.columns(2, gap="medium")
+
+                with row2_c1:
+                    with st.container(border=True):
+                        st.markdown("**C. Errors by Solubility Level (Measured log S)**")
+                        st.caption("RMSE & MAE across measured solubility regimes (n = molecules per bin).")
+                        filtered_preds["Solubility Bin"] = pd.cut(
+                            filtered_preds["Measured_logS"],
+                            bins=[-np.inf, -6, -4, -2, 0, np.inf],
+                            labels=[
+                                "Very Insoluble<br>(<-6)",
+                                "Low<br>(-6 to -4)",
+                                "Moderate<br>(-4 to -2)",
+                                "Soluble<br>(-2 to 0)",
+                                "Highly Soluble<br>(>0)",
+                            ],
+                            include_lowest=True,
+                        )
+                        sol_bin_summary = (
+                            filtered_preds.groupby("Solubility Bin", observed=False)
+                            .agg(
+                                MAE=("Absolute_Error", "mean"),
+                                RMSE=("Error (Pred - Actual)", lambda x: np.sqrt(np.mean(x ** 2)) if len(x) else np.nan),
+                                Count=("Compound ID", "count"),
+                            )
+                            .reset_index()
+                        )
+                        sol_bin_summary["Bin_Label"] = (
+                            sol_bin_summary["Solubility Bin"].astype(str)
+                            + "<br>n=" + sol_bin_summary["Count"].astype(str)
+                        )
+                        fig_sol_err = px.bar(
+                            sol_bin_summary,
+                            x="Bin_Label",
+                            y=["MAE", "RMSE"],
+                            barmode="group",
+                            text_auto=".3f",
+                            hover_data=["Count"],
+                            template="plotly_white",
+                        )
+                        fig_sol_err.update_traces(textposition="outside", cliponaxis=False)
+                        sol_max_y = float(sol_bin_summary[["MAE", "RMSE"]].max().max())
+                        fig_sol_err.update_layout(
+                            height=305,
+                            bargap=0.28,
+                            bargroupgap=0.08,
+                            margin=dict(l=12, r=12, t=34, b=34),
+                            paper_bgcolor="rgba(0, 0, 0, 0)",
+                            plot_bgcolor="rgba(0, 0, 0, 0)",
+                            xaxis_title="",
+                            yaxis_title="Error",
+                            xaxis=dict(showgrid=False, tickfont=dict(size=10.5)),
+                            yaxis=dict(
+                                range=[0, max(sol_max_y * 1.22, 0.5)] if np.isfinite(sol_max_y) else None,
+                                gridcolor="rgba(148, 163, 184, 0.14)",
+                            ),
+                            legend=dict(
+                                title="",
+                                orientation="h",
+                                yanchor="bottom",
+                                y=1.02,
+                                xanchor="right",
+                                x=1,
+                            ),
+                        )
+                        st.plotly_chart(
+                            fig_sol_err,
+                            use_container_width=True,
+                            config={"displayModeBar": False},
+                        )
+
+                with row2_c2:
+                    with st.container(border=True):
+                        d_hdr1, d_hdr2 = st.columns([1.05, 1.45])
+                        with d_hdr1:
+                            st.markdown("**D. Errors by Feature**")
+                        with d_hdr2:
+                            struct_view = st.radio(
+                                "Display Mode",
+                                ["Binned RMSE & MAE", "Scatter Plot"],
+                                horizontal=True,
+                                label_visibility="collapsed",
+                                key="struct_view_mode",
+                            )
+                        chosen_struct = st.selectbox(
+                            "Molecular Characteristic",
+                            DESC_COLS,
+                            label_visibility="collapsed",
+                            key="struct_feature_select",
+                        )
+
+                        struct_event = None
+                        if struct_view == "Binned RMSE & MAE":
+                            binned_tmp = filtered_preds.copy()
+                            binned_tmp["Feature Bin"] = bin_descriptor(binned_tmp[chosen_struct], chosen_struct)
+                            bin_summary = (
+                                binned_tmp.groupby("Feature Bin", observed=False)
+                                .agg(
+                                    MAE=("Absolute_Error", "mean"),
+                                    RMSE=("Error (Pred - Actual)", lambda x: np.sqrt(np.mean(x ** 2)) if len(x) else np.nan),
+                                    Count=("Compound ID", "count"),
+                                )
+                                .reset_index()
+                            )
+                            bin_summary = bin_summary[bin_summary["Count"] > 0]
+                            bin_summary["Bin_Label"] = (
+                                bin_summary["Feature Bin"].astype(str)
+                                + "<br>n=" + bin_summary["Count"].astype(str)
+                            )
+                            fig_struct = px.bar(
+                                bin_summary,
+                                x="Bin_Label",
+                                y=["MAE", "RMSE"],
+                                barmode="group",
+                                text_auto=".3f",
+                                hover_data=["Count"],
+                                template="plotly_white",
+                            )
+                            fig_struct.update_traces(textposition="outside", cliponaxis=False)
+                            st_max_y = float(bin_summary[["MAE", "RMSE"]].max().max())
+                            fig_struct.update_layout(
+                                height=295,
+                                bargap=0.28,
+                                bargroupgap=0.08,
+                                margin=dict(l=12, r=12, t=34, b=34),
+                                paper_bgcolor="rgba(0, 0, 0, 0)",
+                                plot_bgcolor="rgba(0, 0, 0, 0)",
+                                xaxis_title=chosen_struct,
+                                yaxis_title="Error",
+                                xaxis=dict(showgrid=False, tickfont=dict(size=10.5)),
+                                yaxis=dict(
+                                    range=[0, max(st_max_y * 1.22, 0.5)] if np.isfinite(st_max_y) else None,
+                                    gridcolor="rgba(148, 163, 184, 0.14)",
+                                ),
+                                legend=dict(
+                                    title="",
+                                    orientation="h",
+                                    yanchor="bottom",
+                                    y=1.02,
+                                    xanchor="right",
+                                    x=1,
+                                ),
+                            )
+                            st.plotly_chart(
+                                fig_struct,
+                                use_container_width=True,
+                                config={"displayModeBar": False},
+                            )
+                        else:
+                            fig_struct = px.scatter(
+                                filtered_preds,
+                                x=chosen_struct,
+                                y="Absolute_Error",
+                                color="Split",
+                                color_discrete_map=SPLIT_COLORS,
+                                hover_name="Compound ID",
+                                hover_data={
+                                    "Measured_logS": ":.3f",
+                                    "Predicted_logS": ":.3f",
+                                    "smiles": True,
+                                    "Molecule_Index": False,
+                                },
+                                custom_data=["Molecule_Index"],
+                                opacity=0.78,
+                                template="plotly_white",
+                            )
+                            fig_struct.update_layout(
+                                height=295,
+                                margin=dict(l=12, r=12, t=34, b=34),
+                                paper_bgcolor="rgba(0, 0, 0, 0)",
+                                plot_bgcolor="rgba(0, 0, 0, 0)",
+                                xaxis_title=chosen_struct,
+                                yaxis_title="Absolute Error",
+                                xaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                                yaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                                legend=dict(
+                                    title="",
+                                    orientation="h",
+                                    yanchor="bottom",
+                                    y=1.02,
+                                    xanchor="right",
+                                    x=1,
+                                ),
+                            )
+                            struct_event = st.plotly_chart(
+                                fig_struct,
+                                use_container_width=True,
+                                on_select="rerun",
+                                selection_mode="points",
+                                key="tab3_struct_chart",
+                                config={"displayModeBar": False},
+                            )
+
+                # Track latest clicked molecule across Chart A and Chart D
+                p_idx = extract_clicked_mol_index(parity_event)
+                s_idx = extract_clicked_mol_index(struct_event)
+
+                if p_idx != st.session_state.get("tab3_last_parity_idx"):
+                    st.session_state["tab3_last_parity_idx"] = p_idx
+                    if p_idx is not None:
+                        st.session_state["tab3_active_idx"] = p_idx
+                if s_idx != st.session_state.get("tab3_last_struct_idx"):
+                    st.session_state["tab3_last_struct_idx"] = s_idx
+                    if s_idx is not None:
+                        st.session_state["tab3_active_idx"] = s_idx
+
+                active_idx = st.session_state.get("tab3_active_idx")
+                if active_idx is not None:
+                    match_rows = mol_preds_df[mol_preds_df["Molecule_Index"] == active_idx]
+                    if not match_rows.empty:
+                        q_row = match_rows.iloc[0]
+                        q_nb = compute_nearest_train_neighbors(q_row, mol_preds_df, top_k=3)
+                        with st.container(border=True):
+                            q_head1, q_head2, q_head3 = st.columns([2.5, 1.1, 0.7])
+                            with q_head1:
+                                st.markdown(
+                                    f"##### Quick-Inspect Clicked Molecule: `{q_row['Compound ID']}` "
+                                    f"(`{q_row['Split']}` split)"
+                                )
+                            with q_head2:
+                                st.button(
+                                    "Open in Tab 4 Deep-Dive →",
+                                    key="tab3_send_tab4",
+                                    type="primary",
+                                    use_container_width=True,
+                                    on_click=_open_in_tab4,
+                                    args=(int(q_row["Molecule_Index"]), str(q_row["Compound ID"])),
+                                )
+                            with q_head3:
+                                if st.button("Clear", key="tab3_clear_click", use_container_width=True):
+                                    st.session_state["tab3_active_idx"] = None
+                                    st.rerun()
+
+                            qc1, qc2 = st.columns([1.4, 1])
+                            with qc1:
+                                qm1, qm2, qm3, qm4 = st.columns(4)
+                                qm1.metric("Measured", f"{q_row['Measured_logS']:.3f}")
+                                qm2.metric("GNN Pred", f"{q_row['Predicted_logS']:.3f}")
+                                qm3.metric("Signed Error", f"{q_row['Error (Pred - Actual)']:+.3f}")
+                                qm4.metric("ESOL Linear", f"{q_row[ESOL_COL]:.3f}")
+                                st.info(f"Diagnosis: {diagnose_molecule(q_row, q_nb)}")
+                                st.caption(
+                                    f"SMILES: `{q_row['smiles']}` | MW: {q_row['Molecular Weight']:.1f} | "
+                                    f"Rings: {int(q_row['Number of Rings'])} | "
+                                    f"Rot. Bonds: {int(q_row['Number of Rotatable Bonds'])} | "
+                                    f"PSA: {q_row['Polar Surface Area']:.1f}"
+                                )
+                            with qc2:
+                                q_img = render_mol_image(q_row["smiles"], size=(360, 210))
+                                if q_img is not None:
+                                    st.image(q_img, caption=str(q_row["Compound ID"]))
+        else:
+            st.warning("`molecule_predictions.csv` not found. Run `model_training.py` first.")
+# Tab 4: Overall results synthesis, benchmark comparison, and deep-dive molecule inspector
+# Tab 4: Overall results synthesis, benchmark comparison, and deep-dive molecule inspector
+with tab4:
+    if show_tab4:
+        # 1. Model Progression + GNN vs Delaney ESOL Benchmark (aligned bordered cards)
+        ov_left, ov_right = st.columns([1.05, 1], gap="medium")
+
+        with ov_left:
+            with st.container(border=True):
+                st.markdown("**1. Model Progression (Baseline → 4-Layer GraphSAGE)**")
+                stages = []
+                if baseline_df is not None and not baseline_df.empty:
+                    mean_rows = baseline_df[baseline_df["Model"] == "Mean Baseline"]
+                    if not mean_rows.empty:
+                        stages.append(("Mean Baseline", float(mean_rows["Validation RMSE"].iloc[0]), "Validation"))
+                if architecture_df is not None and not architecture_df.empty:
+                    for m_name, label in [("GCN", "GCN (Mean)"), ("GraphSAGE", "SAGE 2L (Mean)")]:
+                        sub = architecture_df[architecture_df["Model"] == m_name]
+                        if not sub.empty:
+                            stages.append((label, float(sub["Validation RMSE"].iloc[0]), "Validation"))
+                if pooling_df is not None and not pooling_df.empty:
+                    sub = pooling_df[pooling_df["Pooling"] == "sum"]
+                    if not sub.empty:
+                        stages.append(("SAGE 2L (Sum)", float(sub["Validation RMSE"].iloc[0]), "Validation"))
+                if layer_df is not None and not layer_df.empty:
+                    sub = layer_df[layer_df["Layers"] == 4]
+                    if not sub.empty:
+                        stages.append(("SAGE 4L (Sum)", float(sub["Validation RMSE"].iloc[0]), "Validation"))
+                if final_df is not None and not final_df.empty:
+                    stages.append(("Final Test (4L)", float(final_df["Test RMSE"].iloc[0]), "Held-Out Test"))
+
+                if stages:
+                    prog_df = pd.DataFrame(stages, columns=["Stage", "RMSE", "Split"])
+                    if len(prog_df) >= 2:
+                        start_val = prog_df["RMSE"].iloc[0]
+                        best_val = prog_df[prog_df["Split"] == "Validation"]["RMSE"].min()
+                        pct_drop = (1.0 - best_val / start_val) * 100
+                        st.caption(
+                            f"Validation RMSE dropped {pct_drop:.1f}% ({start_val:.4f} → {best_val:.4f} log S)."
+                        )
+
+                    fig_prog = px.bar(
+                        prog_df,
+                        x="Stage",
+                        y="RMSE",
+                        color="Split",
+                        text_auto=".4f",
+                        color_discrete_map={"Validation": "#3b82f6", "Held-Out Test": "#10b981"},
+                        template="plotly_white",
+                    )
+                    fig_prog.update_traces(textposition="outside", cliponaxis=False)
+                    fig_prog.update_layout(
+                        height=265,
+                        bargap=0.32,
+                        margin=dict(l=12, r=12, t=36, b=34),
+                        paper_bgcolor="rgba(0, 0, 0, 0)",
+                        plot_bgcolor="rgba(0, 0, 0, 0)",
+                        yaxis_title="RMSE",
+                        xaxis_title="",
+                        xaxis=dict(showgrid=False, tickfont=dict(size=10.5)),
+                        yaxis=dict(
+                            range=[0, float(prog_df["RMSE"].max()) * 1.22],
+                            gridcolor="rgba(148, 163, 184, 0.14)",
+                        ),
+                        legend=dict(
+                            title="",
+                            orientation="h",
+                            yanchor="bottom",
+                            y=1.02,
+                            xanchor="right",
+                            x=1,
+                        ),
+                    )
+                    st.plotly_chart(
+                        fig_prog,
+                        use_container_width=True,
+                        config={"displayModeBar": False},
+                    )
+                else:
+                    st.info("Run `model_training.py` to populate model progression metrics.")
+
+        with ov_right:
+            with st.container(border=True):
+                bm_h1, bm_h2 = st.columns([1.35, 1.35])
+                with bm_h1:
+                    st.markdown("**2. GraphSAGE (4L) vs. ESOL Linear**")
+                with bm_h2:
+                    bench_view = st.radio(
+                        "Benchmark View",
+                        ["Tolerance Bands", "Head-to-Head Scatter"],
+                        horizontal=True,
+                        label_visibility="collapsed",
+                        key="tab4_bench_view",
+                    )
+
+                if mol_preds_df is not None and ESOL_COL in mol_preds_df.columns:
+                    test_sub = mol_preds_df[mol_preds_df["Split"] == "Test"].copy()
+                    test_sub["ESOL_Abs_Error"] = (test_sub[ESOL_COL] - test_sub["Measured_logS"]).abs()
+                    test_sub["Winner"] = np.where(
+                        test_sub["Absolute_Error"] < test_sub["ESOL_Abs_Error"],
+                        "GraphSAGE Closer",
+                        "ESOL Linear Closer",
+                    )
+
+                    gnn_mae = float(test_sub["Absolute_Error"].mean())
+                    esol_mae = float(test_sub["ESOL_Abs_Error"].mean())
+                    gnn_wins = int((test_sub["Absolute_Error"] < test_sub["ESOL_Abs_Error"]).sum())
+                    win_pct = gnn_wins / len(test_sub) * 100
+
+                    st.caption(
+                        f"GNN beats ESOL on {gnn_wins}/{len(test_sub)} test molecules ({win_pct:.1f}%) | "
+                        f"Test MAE: {gnn_mae:.4f} vs. {esol_mae:.4f}."
+                    )
+
+                    if bench_view == "Tolerance Bands":
+                        tol_rows = []
+                        for tol in [0.5, 1.0, 1.5, 2.0]:
+                            tol_rows.append({
+                                "Tolerance": f"±{tol:.1f}",
+                                "Model": "GraphSAGE (4L)",
+                                "Share (%)": float((test_sub["Absolute_Error"] <= tol).mean() * 100),
+                            })
+                            tol_rows.append({
+                                "Tolerance": f"±{tol:.1f}",
+                                "Model": "ESOL Linear",
+                                "Share (%)": float((test_sub["ESOL_Abs_Error"] <= tol).mean() * 100),
+                            })
+                        tol_df = pd.DataFrame(tol_rows)
+
+                        fig_tol = px.bar(
+                            tol_df,
+                            x="Tolerance",
+                            y="Share (%)",
+                            color="Model",
+                            barmode="group",
+                            text_auto=".1f",
+                            color_discrete_map={"GraphSAGE (4L)": "#10b981", "ESOL Linear": "#64748b"},
+                            template="plotly_white",
+                        )
+                        fig_tol.update_traces(textposition="outside", cliponaxis=False)
+                        fig_tol.update_layout(
+                            height=265,
+                            bargap=0.28,
+                            bargroupgap=0.08,
+                            margin=dict(l=12, r=12, t=36, b=34),
+                            paper_bgcolor="rgba(0, 0, 0, 0)",
+                            plot_bgcolor="rgba(0, 0, 0, 0)",
+                            yaxis_title="Test Molecules (%)",
+                            yaxis=dict(range=[0, 118], gridcolor="rgba(148, 163, 184, 0.14)"),
+                            xaxis=dict(title="Error Tolerance (log S)", showgrid=False),
+                            legend=dict(
+                                title="",
+                                orientation="h",
+                                yanchor="bottom",
+                                y=1.02,
+                                xanchor="right",
+                                x=1,
+                            ),
+                        )
+                        st.plotly_chart(
+                            fig_tol,
+                            use_container_width=True,
+                            config={"displayModeBar": False},
+                        )
+                    else:
+                        max_e = float(max(test_sub["Absolute_Error"].max(), test_sub["ESOL_Abs_Error"].max())) + 0.3
+                        fig_h2h = px.scatter(
+                            test_sub,
+                            x="ESOL_Abs_Error",
+                            y="Absolute_Error",
+                            color="Winner",
+                            color_discrete_map={"GraphSAGE Closer": "#10b981", "ESOL Linear Closer": "#f59e0b"},
+                            hover_name="Compound ID",
+                            hover_data={"Measured_logS": ":.2f", "Predicted_logS": ":.2f", ESOL_COL: ":.2f"},
+                            opacity=0.8,
+                            template="plotly_white",
+                        )
+                        fig_h2h.add_trace(go.Scatter(
+                            x=[0, max_e],
+                            y=[0, max_e],
+                            mode="lines",
+                            line=dict(dash="dash", color="#888888", width=1.6),
+                            hoverinfo="skip",
+                            name="Equal Error",
+                        ))
+                        fig_h2h.update_layout(
+                            height=265,
+                            margin=dict(l=12, r=12, t=36, b=34),
+                            paper_bgcolor="rgba(0, 0, 0, 0)",
+                            plot_bgcolor="rgba(0, 0, 0, 0)",
+                            xaxis_title="ESOL Linear |Error|",
+                            yaxis_title="GraphSAGE |Error|",
+                            xaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                            yaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                            legend=dict(
+                                title="",
+                                orientation="h",
+                                yanchor="bottom",
+                                y=1.02,
+                                xanchor="right",
+                                x=1,
+                                font=dict(size=10.5),
+                            ),
+                        )
+                        st.plotly_chart(
+                            fig_h2h,
+                            use_container_width=True,
+                            config={"displayModeBar": False},
+                        )
+                else:
+                    st.warning("`molecule_predictions.csv` unavailable for ESOL comparison.")
+
+        # 2. Interactive Molecule Inspector (single unified bordered card)
+        st.html('<div id="molecule-inspector-anchor"></div>')
+
+        if mol_preds_df is not None:
+            # Apply any pending molecule selection BEFORE instantiating Tab 4 widgets
+            pending_idx = st.session_state.pop("tab4_pending_mol_idx", None)
+            if pending_idx is not None:
+                pending_rows = mol_preds_df[mol_preds_df["Molecule_Index"] == pending_idx]
+                if not pending_rows.empty:
+                    target_row = pending_rows.iloc[0]
+                    st.session_state["tab4_split_select"] = str(target_row["Split"])
+                    st.session_state["tab4_filter_mode"] = "All Molecules"
+                    st.session_state["tab4_search"] = ""
+                    st.session_state["tab4_mol_select"] = make_display_label(target_row)
+
+            with st.container(border=True):
+                t4_hdr1, t4_hdr2 = st.columns([3.0, 0.9])
+                with t4_hdr1:
+                    st.markdown("##### Interactive Molecule Inspector")
+                with t4_hdr2:
+                    st.button(
+                        "← Back to Tab 3 Errors",
+                        key="tab4_back_tab3",
+                        use_container_width=True,
+                        on_click=_go_to_tab,
+                        args=(TAB_LABELS[2],),
+                    )
+
+                _tab4_open = getattr(tab4, "open", None)
+                _tab4_is_visible = (_tab4_open if (_TABS_SUPPORTS_STATE and _tab4_open is not None) else show_tab4)
+                if _tab4_is_visible:
+                    _jumped_mol = st.session_state.pop("tab4_from_tab3_mol", None)
+                    if _jumped_mol:
+                        st.success(f"Jumped from Tab 3 to inspect `{_jumped_mol}`.")
+                    if st.session_state.pop("tab4_scroll_to_inspector", False):
+                        components.html(
+                            """
+                            <script>
+                            setTimeout(function() {
+                                try {
+                                    const el = window.parent.document.getElementById("molecule-inspector-anchor");
+                                    if (el) { el.scrollIntoView({behavior: "smooth", block: "start"}); }
+                                } catch (e) {}
+                            }, 150);
+                            </script>
+                            """,
+                            height=0,
+                        )
+
+                ctrl_split, ctrl_preset, ctrl_search, ctrl_mol = st.columns([0.8, 1.25, 1.0, 1.8])
+
+                with ctrl_split:
+                    inspector_split = st.selectbox(
+                        "Split:",
+                        ["Test", "Validation", "Train", "All Splits"],
+                        index=0,
+                        key="tab4_split_select",
+                    )
+
+                with ctrl_preset:
+                    filter_mode = st.selectbox(
+                        "Preset:",
+                        [
+                            "Top 20 Worst Predictions",
+                            "Top 20 Best Predictions",
+                            "Highly Soluble Outliers (Measured > 0)",
+                            "Reference Molecules (Phenol, Caffeine)",
+                            "All Molecules",
+                        ],
+                        index=0,
+                        key="tab4_filter_mode",
+                    )
+
+                with ctrl_search:
+                    search_query = st.text_input(
+                        "Search Name / SMILES:",
+                        value="",
+                        placeholder="hexacosane, Dimecron...",
+                        key="tab4_search",
+                    ).strip()
+
+                if inspector_split == "All Splits":
+                    split_df = mol_preds_df.copy()
+                else:
+                    split_df = mol_preds_df[mol_preds_df["Split"] == inspector_split].copy()
+
+                fallback_note = None
+                if filter_mode == "Top 20 Worst Predictions":
+                    subset_df = split_df.sort_values("Absolute_Error", ascending=False).head(20)
+                elif filter_mode == "Top 20 Best Predictions":
+                    subset_df = split_df.sort_values("Absolute_Error", ascending=True).head(20)
+                elif filter_mode == "Highly Soluble Outliers (Measured > 0)":
+                    subset_df = split_df[split_df["Measured_logS"] > 0].sort_values("Absolute_Error", ascending=False)
+                    if subset_df.empty:
+                        fallback_note = f"No Measured > 0 molecules in {inspector_split}; showing all."
+                        subset_df = split_df.sort_values("Absolute_Error", ascending=False)
+                elif filter_mode == "Reference Molecules (Phenol, Caffeine)":
+                    subset_df = split_df[
+                        split_df["Compound ID"].str.lower().isin(["benzene", "phenol", "caffeine"])
+                    ]
+                    if subset_df.empty:
+                        ref_all = mol_preds_df[
+                            mol_preds_df["Compound ID"].str.lower().isin(["benzene", "phenol", "caffeine"])
+                        ]
+                        if not ref_all.empty:
+                            fallback_note = f"Showing reference molecules across all splits (not in {inspector_split})."
+                            subset_df = ref_all
+                        else:
+                            subset_df = split_df.sort_values("Absolute_Error", ascending=False)
+                else:
+                    subset_df = split_df.sort_values("Absolute_Error", ascending=False)
+
+                if search_query:
+                    split_mask = (
+                        split_df["Compound ID"].astype(str).str.contains(search_query, case=False, na=False)
+                        | split_df["smiles"].astype(str).str.contains(search_query, case=False, na=False)
+                    )
+                    matched_split = split_df[split_mask].sort_values("Absolute_Error", ascending=False)
+                    if not matched_split.empty:
+                        subset_df = matched_split
+                        fallback_note = None
+                    else:
+                        all_mask = (
+                            mol_preds_df["Compound ID"].astype(str).str.contains(search_query, case=False, na=False)
+                            | mol_preds_df["smiles"].astype(str).str.contains(search_query, case=False, na=False)
+                        )
+                        matched_all = mol_preds_df[all_mask].sort_values("Absolute_Error", ascending=False)
+                        if not matched_all.empty:
+                            fallback_note = f"No '{search_query}' in {inspector_split}; showing matches across all splits."
+                            subset_df = matched_all
+                        else:
+                            st.warning(f"No molecule matched '{search_query}'.")
+
+                subset_df = subset_df.copy()
+                subset_df["Display_Label"] = subset_df.apply(make_display_label, axis=1)
+                label_options = subset_df["Display_Label"].tolist()
+
+                if st.session_state.get("tab4_mol_select") not in label_options and label_options:
+                    st.session_state["tab4_mol_select"] = label_options[0]
+
+                with ctrl_mol:
+                    selected_label = st.selectbox(
+                        "Molecule:",
+                        label_options,
+                        key="tab4_mol_select",
+                    )
+
+                if fallback_note:
+                    st.caption(fallback_note)
+
+                mol_row = subset_df[subset_df["Display_Label"] == selected_label].iloc[0]
+                current_mol_idx = int(mol_row["Molecule_Index"])
+                neighbors_df = compute_nearest_train_neighbors(mol_row, mol_preds_df, top_k=3)
+
+                esol_pred = float(mol_row[ESOL_COL])
+                esol_err = abs(esol_pred - float(mol_row["Measured_logS"]))
+                gnn_err = float(mol_row["Absolute_Error"])
+                err_diff = esol_err - gnn_err
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Measured (log S)", f"{mol_row['Measured_logS']:.3f}")
+                m2.metric("GNN Predicted (log S)", f"{mol_row['Predicted_logS']:.3f}")
+                esol_delta_text = (
+                    f"+{err_diff:.3f} better than ESOL"
+                    if err_diff >= 0
+                    else f"{err_diff:.3f} worse than ESOL"
+                )
+                m3.metric(
+                    "GNN Signed Error",
+                    f"{mol_row['Error (Pred - Actual)']:+.3f}",
+                    delta=esol_delta_text,
+                    delta_color="normal",
+                )
+                m4.metric("ESOL Linear Pred", f"{esol_pred:.3f}")
+
+                st.info(f"**Diagnosis:** {diagnose_molecule(mol_row, neighbors_df)}")
+
+                insp_col1, insp_col2 = st.columns([1.18, 1], gap="medium")
+
+                with insp_col1:
+                    st.caption(
+                        f"**ID:** `{mol_row['Compound ID']}` | **Split:** `{mol_row['Split']}` | "
+                        f"**Index:** `{mol_row['Molecule_Index']}` | **SMILES:** `{mol_row['smiles']}`"
+                    )
+
+                    desc_df = pd.DataFrame([{
+                        "MW": round(float(mol_row["Molecular Weight"]), 1),
+                        "PSA": round(float(mol_row["Polar Surface Area"]), 1),
+                        "Rings": int(mol_row["Number of Rings"]),
+                        "H-Donors": int(mol_row["Number of H-Bond Donors"]),
+                        "Rot. Bonds": int(mol_row["Number of Rotatable Bonds"]),
+                        "Min Deg.": int(mol_row["Minimum Degree"]),
+                    }])
+                    st.dataframe(desc_df, use_container_width=True, hide_index=True, height=74)
+
+                    st.markdown("**Nearest Training References (Top 3 by Property Similarity)**")
+                    if not neighbors_df.empty:
+                        st.dataframe(neighbors_df, use_container_width=True, hide_index=True, height=144)
+                        st.caption(
+                            "**Reading Guide:** **Descriptor Dist** measures property distance in standard deviations "
+                            "(< 0.5 = strong support; > 1.8 = high extrapolation risk). "
+                            "**Tanimoto Sim** measures 2D fingerprint structural overlap (0.0 = completely distinct; 1.0 = identical)."
+                        )
+
+                with insp_col2:
+                    st.markdown("**2D Structure (RDKit)**")
+                    img = render_mol_image(mol_row["smiles"], size=(380, 220))
+                    if img is not None:
+                        st.image(img, caption=str(mol_row["Compound ID"]))
+                    elif RDKIT_AVAILABLE:
+                        st.warning("Could not parse SMILES with RDKit.")
+                    else:
+                        st.info("Install `rdkit` to display 2D molecular structures.")
+
+            # 3. Clickable Test Highlights Table (bordered card)
+            test_only = mol_preds_df[mol_preds_df["Split"] == "Test"].copy()
+            show_cols = [
+                "Compound ID", "Measured_logS", "Predicted_logS",
+                "Error (Pred - Actual)", "Absolute_Error",
+                "Molecular Weight", "Number of Rings", "Polar Surface Area", "smiles",
+            ]
+            rename_map = {
+                "Measured_logS": "Measured",
+                "Predicted_logS": "Predicted",
+                "Error (Pred - Actual)": "Signed Err",
+                "Absolute_Error": "|Error|",
+                "Molecular Weight": "MW",
+                "Number of Rings": "Rings",
+                "Polar Surface Area": "PSA",
+            }
+
+            with st.container(border=True):
+                st.markdown("**Test Set Highlights**")
+                tbl_t1, tbl_t2 = st.tabs([
+                    "Top 5 Worst Test Failures",
+                    "Top 5 Most Accurate Test Predictions",
+                ])
+
+                def _handle_table_click(event_obj, source_df, state_key):
+                    sel = getattr(event_obj, "selection", None)
+                    rows = getattr(sel, "rows", None) if sel is not None else None
+                    if not rows:
+                        st.session_state[state_key] = None
+                        return
+                    chosen_idx = int(source_df.iloc[rows[0]]["Molecule_Index"])
+                    if (
+                        chosen_idx != st.session_state.get(state_key)
+                        and chosen_idx != current_mol_idx
+                    ):
+                        st.session_state[state_key] = chosen_idx
+                        st.session_state["tab4_pending_mol_idx"] = chosen_idx
+                        st.rerun()
+
+                with tbl_t1:
+                    worst5_src = test_only.sort_values("Absolute_Error", ascending=False).head(5).reset_index(drop=True)
+                    ev_worst = st.dataframe(
+                        worst5_src[show_cols].rename(columns=rename_map),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=212,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key="tab4_tbl_worst",
+                    )
+                    _handle_table_click(ev_worst, worst5_src, "tab4_last_tbl_worst")
+
+                with tbl_t2:
+                    best5_src = test_only.sort_values("Absolute_Error", ascending=True).head(5).reset_index(drop=True)
+                    ev_best = st.dataframe(
+                        best5_src[show_cols].rename(columns=rename_map),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=212,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key="tab4_tbl_best",
+                    )
+                    _handle_table_click(ev_best, best5_src, "tab4_last_tbl_best")
+
+            # 4. Summarized Takeaway Cards (short, balanced 3-bullet cards)
+            worst_mol = test_only.sort_values("Absolute_Error", ascending=False).iloc[0]
+            best_mol = test_only.sort_values("Absolute_Error", ascending=True).iloc[0]
+            test_rmse = float(np.sqrt(np.mean(test_only["Error (Pred - Actual)"] ** 2)))
+            test_mae = float(test_only["Absolute_Error"].mean())
+            acc_10 = float((test_only["Absolute_Error"] <= 1.0).mean() * 100)
+            n_outliers = int((test_only["Absolute_Error"] > 2.0).sum())
+
+            sum_c1, sum_c2, sum_c3 = st.columns(3, gap="medium")
+            with sum_c1:
+                with st.container(border=True):
+                    st.markdown("**Where It Excels**")
+                    st.markdown(
+                        f"- **{acc_10:.1f}%** within ±1.0 log S (MAE `{test_mae:.4f}`, beats ESOL).\n"
+                        f"- Best in dense middle range (`-4 to 0`, MW `< 250`).\n"
+                        f"- Top test hit: **`{best_mol['Compound ID']}`** (`{best_mol['Error (Pred - Actual)']:+.3f}`)."
+                    )
+
+            with sum_c2:
+                with st.container(border=True):
+                    st.markdown("**Main Failure Modes**")
+                    st.markdown(
+                        f"- Only **{n_outliers}/{len(test_only)}** test errors exceed `2.0` log S.\n"
+                        f"- Worst outlier: **`{worst_mol['Compound ID']}`** (`{worst_mol['Error (Pred - Actual)']:+.3f}`, long chain).\n"
+                        f"- Hardest cases: sparse tails (`<-6`, `>0`) & heavy rings."
+                    )
+
+            with sum_c3:
+                with st.container(border=True):
+                    st.markdown("**Phase 2 Candidate**")
+                    st.markdown(
+                        f"- **Model:** 4-layer GraphSAGE (Sum Pool, 64 hidden).\n"
+                        f"- **Score:** `{test_rmse:.4f}` Test RMSE (Seed `42`).\n"
+                        f"- **Next:** Graph XAI fidelity & RDKit atom overlays."
+                    )
+        else:
+            st.warning("`molecule_predictions.csv` not found. Run `model_training.py` first.")
