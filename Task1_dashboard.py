@@ -1543,105 +1543,14 @@ with tab4:
                         st.dataframe(neighbors_df, use_container_width=True, hide_index=True, height=144)
 
                 with insp_col2:
-                    sub_struct, sub_parity = st.tabs(["2D Structure (RDKit)", "Parity Context (Click to Switch)"])
-
-                    with sub_struct:
-                        img = render_mol_image(mol_row["smiles"], size=(380, 220))
-                        if img is not None:
-                            st.image(img, caption=str(mol_row["Compound ID"]))
-                        elif RDKIT_AVAILABLE:
-                            st.warning("Could not parse SMILES with RDKit.")
-                        else:
-                            st.info("Install `rdkit` to display 2D molecular structures.")
-
-                    with sub_parity:
-                        bg_df = split_df if not split_df.empty else mol_preds_df
-                        bg_label = "All" if inspector_split == "All Splits" else inspector_split
-                        min_v = float(min(
-                            bg_df["Measured_logS"].min(),
-                            bg_df["Predicted_logS"].min(),
-                            mol_row["Measured_logS"],
-                            mol_row["Predicted_logS"],
-                        )) - 0.5
-                        max_v = float(max(
-                            bg_df["Measured_logS"].max(),
-                            bg_df["Predicted_logS"].max(),
-                            mol_row["Measured_logS"],
-                            mol_row["Predicted_logS"],
-                        )) + 0.5
-
-                        fig_ctx = go.Figure()
-                        fig_ctx.add_trace(go.Scatter(
-                            x=bg_df["Measured_logS"],
-                            y=bg_df["Predicted_logS"],
-                            mode="markers",
-                            marker=dict(size=6, color="#64748b", opacity=0.45),
-                            text=bg_df["Compound ID"],
-                            customdata=bg_df[["Molecule_Index"]].to_numpy(),
-                            hovertemplate="%{text}<br>Measured: %{x:.2f}<br>Predicted: %{y:.2f}<extra></extra>",
-                            name=bg_label,
-                        ))
-                        fig_ctx.add_trace(go.Scatter(
-                            x=[min_v, max_v],
-                            y=[min_v, max_v],
-                            mode="lines",
-                            line=dict(dash="dash", color="#888888", width=1.6),
-                            hoverinfo="skip",
-                            name="Ideal",
-                        ))
-                        fig_ctx.add_trace(go.Scatter(
-                            x=[mol_row["Measured_logS"], mol_row["Measured_logS"]],
-                            y=[mol_row["Measured_logS"], mol_row["Predicted_logS"]],
-                            mode="lines",
-                            line=dict(color="#ef4444", width=2, dash="dot"),
-                            hoverinfo="skip",
-                            showlegend=False,
-                        ))
-                        fig_ctx.add_trace(go.Scatter(
-                            x=[mol_row["Measured_logS"]],
-                            y=[mol_row["Predicted_logS"]],
-                            mode="markers",
-                            marker=dict(size=13, symbol="star", color="#ef4444", line=dict(color="white", width=1)),
-                            customdata=[[current_mol_idx]],
-                            name="GNN",
-                        ))
-                        fig_ctx.add_trace(go.Scatter(
-                            x=[mol_row["Measured_logS"]],
-                            y=[esol_pred],
-                            mode="markers",
-                            marker=dict(size=9, symbol="diamond", color="#f59e0b", line=dict(color="white", width=1)),
-                            hoverinfo="skip",
-                            name="ESOL",
-                        ))
-                        fig_ctx.update_layout(
-                            height=255,
-                            margin=dict(l=10, r=10, t=30, b=28),
-                            paper_bgcolor="rgba(0, 0, 0, 0)",
-                            plot_bgcolor="rgba(0, 0, 0, 0)",
-                            xaxis_title="Measured (log S)",
-                            yaxis_title="Predicted",
-                            xaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
-                            yaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
-                            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=10)),
-                        )
-                        ctx_event = st.plotly_chart(
-                            fig_ctx,
-                            use_container_width=True,
-                            on_select="rerun",
-                            selection_mode="points",
-                            key="tab4_mini_parity",
-                            config={"displayModeBar": False},
-                        )
-                        clicked_ctx_idx = extract_clicked_mol_index(ctx_event)
-                        if clicked_ctx_idx is None:
-                            st.session_state["tab4_last_ctx_click"] = None
-                        elif (
-                            clicked_ctx_idx != st.session_state.get("tab4_last_ctx_click")
-                            and clicked_ctx_idx != current_mol_idx
-                        ):
-                            st.session_state["tab4_last_ctx_click"] = clicked_ctx_idx
-                            st.session_state["tab4_pending_mol_idx"] = clicked_ctx_idx
-                            st.rerun()
+                    st.markdown("**2D Structure (RDKit)**")
+                    img = render_mol_image(mol_row["smiles"], size=(380, 220))
+                    if img is not None:
+                        st.image(img, caption=str(mol_row["Compound ID"]))
+                    elif RDKIT_AVAILABLE:
+                        st.warning("Could not parse SMILES with RDKit.")
+                    else:
+                        st.info("Install `rdkit` to display 2D molecular structures.")
 
             # 3. Clickable Test Highlights Table (bordered card)
             test_only = mol_preds_df[mol_preds_df["Split"] == "Test"].copy()
@@ -1662,10 +1571,9 @@ with tab4:
 
             with st.container(border=True):
                 st.markdown("**Test Set Highlights**")
-                tbl_t1, tbl_t2, tbl_t3 = st.tabs([
+                tbl_t1, tbl_t2 = st.tabs([
                     "Top 5 Worst Test Failures",
                     "Top 5 Most Accurate Test Predictions",
-                    "Full Predictions Table (All Splits)",
                 ])
 
                 def _handle_table_click(event_obj, source_df, state_key):
@@ -1708,19 +1616,6 @@ with tab4:
                         key="tab4_tbl_best",
                     )
                     _handle_table_click(ev_best, best5_src, "tab4_last_tbl_best")
-
-                with tbl_t3:
-                    full_src = mol_preds_df.sort_values("Absolute_Error", ascending=False).reset_index(drop=True)
-                    ev_full = st.dataframe(
-                        full_src[["Molecule_Index", "Split"] + show_cols].rename(columns=rename_map),
-                        use_container_width=True,
-                        hide_index=True,
-                        height=250,
-                        on_select="rerun",
-                        selection_mode="single-row",
-                        key="tab4_tbl_full",
-                    )
-                    _handle_table_click(ev_full, full_src, "tab4_last_tbl_full")
 
             # 4. Summarized Takeaway Cards (short, balanced 3-bullet cards)
             worst_mol = test_only.sort_values("Absolute_Error", ascending=False).iloc[0]
