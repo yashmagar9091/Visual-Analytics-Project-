@@ -1538,9 +1538,14 @@ with tab4:
                     }])
                     st.dataframe(desc_df, use_container_width=True, hide_index=True, height=74)
 
-                    st.markdown("**Closest Molecules Seen During Training (Top 3)**")
+                    st.markdown("**Nearest Training References (Top 3 by Property Similarity)**")
                     if not neighbors_df.empty:
                         st.dataframe(neighbors_df, use_container_width=True, hide_index=True, height=144)
+                        st.caption(
+                            "**Reading Guide:** **Descriptor Dist** measures property distance in standard deviations "
+                            "(< 0.5 = strong support; > 1.8 = high extrapolation risk). "
+                            "**Tanimoto Sim** measures 2D fingerprint structural overlap (0.0 = completely distinct; 1.0 = identical)."
+                        )
 
                 with insp_col2:
                     st.markdown("**2D Structure (RDKit)**")
