@@ -1,0 +1,5 @@
+# Tested with Python 3.12; CPU reference environment.
+torch==2.11.0
+torch-geometric==2.7.0
+rdkit==2026.3.1
+deepchem==2.8.1.dev20260821122258
