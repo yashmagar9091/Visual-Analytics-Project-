@@ -47,6 +47,36 @@ st.html("""
 [data-testid="stExpanderDetails"] hr {
     margin: 0.45rem 0 !important;
 }
+/* Faded box styling for tabs */
+[data-testid="stTabs"] [role="tablist"] {
+    gap: 0.5rem;
+    border-bottom: none !important;
+    padding-bottom: 0.25rem;
+}
+
+[data-testid="stTabs"] [role="tab"] {
+    background-color: rgba(148, 163, 184, 0.08);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 8px;
+    padding: 0.45rem 0.9rem;
+    transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+[data-testid="stTabs"] [role="tab"]:hover {
+    background-color: rgba(148, 163, 184, 0.16);
+    border-color: rgba(148, 163, 184, 0.35);
+}
+
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
+    background-color: rgba(255, 75, 75, 0.14);
+    border: 1px solid rgba(255, 75, 75, 0.5);
+    font-weight: 600;
+}
+
+/* Hide the default bottom underline so the boxes look clean */
+[data-testid="stTabs"] [data-baseweb="tab-highlight"] {
+    display: none !important;
+}
 </style>
 """)
 
