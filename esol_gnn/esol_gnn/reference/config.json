@@ -1,0 +1,27 @@
+{
+  "model": {
+    "num_node_features": 11,
+    "num_edge_features": 1,
+    "dim": 32,
+    "num_layers": 3,
+    "dropout": 0.15
+  },
+  "run": {
+    "seed": 42,
+    "epochs": 500,
+    "batch_size": 128,
+    "optimizer": "Adam",
+    "lr": 0.001,
+    "weight_decay": 0.0,
+    "pooling": "add",
+    "device": "cpu",
+    "threads": 1,
+    "torch": "2.11.0",
+    "torch_geometric": "2.7.0",
+    "rdkit": "2026.03.1",
+    "target": "measured log solubility in mols per litre",
+    "metric_units": "log mol/L",
+    "split_type": "deepchem_scaffold"
+  },
+  "best_epoch": 450
+}

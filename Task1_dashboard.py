@@ -1,5 +1,5 @@
 # Run: streamlit run Task1_dashboard.py
-
+import json
 import contextlib
 import inspect
 from pathlib import Path
@@ -101,6 +101,64 @@ def render_mol_image(smiles, size=(420, 270)):
     except Exception:
         pass
     return Draw.MolToImage(mol_obj, size=size)
+@st.cache_data
+def load_json_results(filename):
+    path = RESULTS_DIR / filename
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return None
+
+
+def render_mol_shapley_image(smiles, scores, size=(420, 270)):
+    """Render 2D RDKit structure with per-atom signed Shapley highlights (Blue=+, Red=-)."""
+    if not RDKIT_AVAILABLE:
+        return None
+    mol_obj = Chem.MolFromSmiles(str(smiles))
+    if mol_obj is None:
+        return None
+    try:
+        rdDepictor.Compute2DCoords(mol_obj)
+    except Exception:
+        pass
+
+    scores_arr = np.asarray(scores, dtype=float)
+    n_atoms = mol_obj.GetNumAtoms()
+    max_abs = float(np.max(np.abs(scores_arr))) if len(scores_arr) > 0 else 0.0
+
+    highlight_atoms = []
+    highlight_colors = {}
+    highlight_radii = {}
+    if max_abs > 1e-9:
+        for i in range(min(n_atoms, len(scores_arr))):
+            val = float(scores_arr[i])
+            t = min(1.0, abs(val) / max_abs)
+            if t < 0.05:
+                continue  # Leave near-zero atoms unhighlighted for visual clarity
+            # Blend from white toward blue (+) or red (-)
+            target = (0.15, 0.48, 0.96) if val >= 0 else (0.94, 0.25, 0.25)
+            color = tuple(1.0 - t * (1.0 - c) for c in target)
+            highlight_atoms.append(i)
+            highlight_colors[i] = color
+            highlight_radii[i] = 0.45
+
+    try:
+        from io import BytesIO
+        from PIL import Image
+        from rdkit.Chem.Draw import rdMolDraw2D
+
+        drawer = rdMolDraw2D.MolDraw2DCairo(size[0], size[1])
+        rdMolDraw2D.PrepareAndDrawMolecule(
+            drawer,
+            mol_obj,
+            highlightAtoms=highlight_atoms,
+            highlightBonds=[],
+            highlightAtomColors=highlight_colors,
+            highlightAtomRadii=highlight_radii,
+        )
+        drawer.FinishDrawing()
+        return Image.open(BytesIO(drawer.GetDrawingText()))
+    except Exception:
+        return Draw.MolToImage(mol_obj, size=size)
 
 def render_metric_bar(
     data,
@@ -184,6 +242,8 @@ def render_metric_bar(
         ),
     )
     st.plotly_chart(fig, use_container_width=True)
+
+
 def bin_descriptor(series, col_name):
     if col_name == "Molecular Weight":
         return pd.cut(
@@ -362,23 +422,26 @@ split_comp_df = load_results("split_comparison.csv")
 final_df = load_results("final_model_results.csv")
 curves_df = load_results("final_training_curves.csv")
 mol_preds_df = load_results("molecule_predictions.csv")
-
+task2_df = load_results("task2_shapley_eval.csv")
+task2_attrs = load_json_results("task2_atom_attributions.json")
 # Project overview and summary metrics
-with st.expander("Project Overview & Current Best Model Performance", expanded=False):
+with st.expander("Project Overview & Fixed Reference Model Performance", expanded=False):
     st.caption(
         "ESOL aqueous solubility prediction (log S in mol/L) | "
-        "Input: 5 RDKit atom features | Training: Adam (lr = 0.001), Dropout = 0.2, 100 epochs (Best Epoch 97)"
+        "Input: 11 atom features + 1 bond-type edge feature | "
+        "Training: Adam (lr = 0.001), Dropout = 0.15, 500 epochs (Best Epoch 450) | "
+        "DeepChem Scaffold Split (`reference/best_model.pt`)"
     )
 
     total_col, train_col, val_col, test_col, seed_col = st.columns(5)
     total_col.metric("Total Molecules", f"{len(df):,}" if not df.empty else "1,128")
-    train_col.metric("Training (70%)", "789")
-    val_col.metric("Validation (15%)", "169")
-    test_col.metric("Test (15%)", "170")
-    seed_col.metric("Random Seed", "42")
+    train_col.metric("Training (80%)", "902")
+    val_col.metric("Validation (10%)", "113")
+    test_col.metric("Test (10%)", "113")
+    seed_col.metric("Split / Seed", "Scaffold (42)")
 
     st.divider()
-    st.markdown("**Best Model Performance (GraphSAGE, Sum Pooling, 64 Hidden, 4 Layers)**")
+    st.markdown("**Fixed Reference Model Performance (3-Layer ResGatedGraphConv, Sum Pooling, dim=32)**")
 
     if final_df is not None:
         result = final_df.iloc[0]
@@ -389,14 +452,15 @@ with st.expander("Project Overview & Current Best Model Performance", expanded=F
         c4.metric("Within ±0.5 log S", f"{result['Accuracy ±0.5 (%)']:.2f}%")
         c5.metric("Within ±1.0 log S", f"{result['Accuracy ±1.0 (%)']:.2f}%")
     else:
-        st.info("Run `model_training.py` to generate `final_model_results.csv`.")
+        st.info("Run `Model_Training.py` to generate `final_model_results.csv`.")
+
 TAB_LABELS = [
     "Model & Hyperparameter Comparisons",
     "Data Split & Training Curves",
     "Errors by Solubility, Structure & Split",
     "Molecule Inspector & Results",
+    "Shapley Explanations & Fidelity",
 ]
-
 
 def _go_to_tab(tab_label):
     st.session_state["nav_target_tab"] = tab_label
@@ -420,12 +484,12 @@ if _nav_target in TAB_LABELS:
     st.session_state["main_tabs"] = _nav_target
 
 if _TABS_SUPPORTS_STATE:
-    tab1, tab2, tab3, tab4 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
         TAB_LABELS,
         key="main_tabs",
         on_change="rerun",
     )
-    show_tab1 = show_tab2 = show_tab3 = show_tab4 = True
+    show_tab1 = show_tab2 = show_tab3 = show_tab4 = show_tab5 = True
 else:
     if hasattr(st, "segmented_control"):
         _seg_kwargs = dict(
@@ -446,15 +510,19 @@ else:
         )
     if _active_tab is None:
         _active_tab = TAB_LABELS[0]
-    tab1 = tab2 = tab3 = tab4 = contextlib.nullcontext()
+    tab1 = tab2 = tab3 = tab4 = tab5 = contextlib.nullcontext()
     show_tab1 = _active_tab == TAB_LABELS[0]
     show_tab2 = _active_tab == TAB_LABELS[1]
     show_tab3 = _active_tab == TAB_LABELS[2]
     show_tab4 = _active_tab == TAB_LABELS[3]
-
+    show_tab5 = _active_tab == TAB_LABELS[4]
 # Tab 1: Model architecture, pooling, and hyperparameter comparisons
 with tab1:
     if show_tab1:
+        st.caption(
+            "Task 1 exploratory ablation study (70/15/15 random split, Seed 42) used to identify Sum Pooling and deeper GNNs "
+            "before adopting the fixed course reference checkpoint (`ResGatedGraphConv`, 3L, Sum Pool) for final evaluation and Task 2."
+        )
         ctrl_col, ref_col, _ = st.columns([1.0, 1.1, 1.8])
         with ctrl_col:
             selected_metric = st.selectbox(
@@ -523,7 +591,7 @@ with tab1:
                         as_str=True,
                     )
                 else:
-                    st.info("Run `model_training.py` to generate `layer_comparison.csv`.")
+                    st.info("Run `Model_Training.py` to generate `layer_comparison.csv`.")
 
         with col_d:
             with st.container(border=True):
@@ -537,10 +605,8 @@ with tab1:
                         as_str=True,
                     )
                 else:
-                    st.info("Run `model_training.py` to generate `learning_rate_comparison.csv`.")
+                    st.info("Run `Model_Training.py` to generate `learning_rate_comparison.csv`.")
 
-# Tab 2: Split comparison and training curves
-# Tab 2: Split comparison and training curves
 # Tab 2: Split comparison, training curves, and model progression
 with tab2:
     if show_tab2:
@@ -608,11 +674,13 @@ with tab2:
                 )
                 st.dataframe(split_comp_df, use_container_width=True, hide_index=True, height=235)
             else:
-                st.info("Run `model_training.py` to generate `split_comparison.csv`.")
+                st.info("Run `Model_Training.py` to generate `split_comparison.csv`.")
 
         with col_s2:
             st.subheader("Training & Validation Curves")
-            st.caption("100 epochs (Seed 42) for the selected 4-layer GraphSAGE (Sum Pool) model.")
+            st.caption(
+                "500 epochs (Seed 42, Best Epoch 450) for the fixed 3-layer ResGatedGraphConv (Sum Pool) reference model."
+            )
             if curves_df is not None:
                 loss_unit = st.radio(
                     "Loss Scale",
@@ -677,7 +745,7 @@ with tab2:
                     config={"displayModeBar": False},
                 )
             else:
-                st.warning("`final_training_curves.csv` not found. Run `model_training.py` first.")
+                st.warning("`final_training_curves.csv` not found. Run `Model_Training.py` first.")
 
             # Model Progression card placed right below Training Curves
             with st.container(border=True):
@@ -700,11 +768,11 @@ with tab2:
                     if not sub.empty:
                         stages.append(("SAGE 4L Sum", float(sub["Validation RMSE"].iloc[0]), "Validation"))
                 if final_df is not None and not final_df.empty:
-                    stages.append(("Test (4L)", float(final_df["Test RMSE"].iloc[0]), "Held-Out Test"))
+                    stages.append(("Ref Model (Test)", float(final_df["Test RMSE"].iloc[0]), "Held-Out Test"))
 
                 if stages:
                     prog_df = pd.DataFrame(stages, columns=["Stage", "RMSE", "Split"])
-                    st.markdown("**Model Progression (Baseline → 4-Layer GraphSAGE)**")
+                    st.markdown("**Model Progression (Task 1 Exploration → Fixed Reference Test)**")
                     if len(prog_df) >= 2:
                         start_val = prog_df["RMSE"].iloc[0]
                         best_val = prog_df[prog_df["Split"] == "Validation"]["RMSE"].min()
@@ -752,7 +820,8 @@ with tab2:
                         config={"displayModeBar": False},
                     )
                 else:
-                    st.info("Run `model_training.py` to populate model progression metrics.")
+                    st.info("Run `Model_Training.py` to populate model progression metrics.")
+
 # Tab 3: Interactive error analysis by solubility, structure, and split
 with tab3:
     if show_tab3:
@@ -1205,9 +1274,8 @@ with tab3:
                                 if q_img is not None:
                                     st.image(q_img, caption=str(q_row["Compound ID"]))
         else:
-            st.warning("`molecule_predictions.csv` not found. Run `model_training.py` first.")
-# Tab 4: Overall results synthesis, benchmark comparison, and deep-dive molecule inspector
-# Tab 4: Overall results synthesis, deep-dive molecule inspector, and test set highlights
+            st.warning("`molecule_predictions.csv` not found. Run `Model_Training.py` first.")
+
 # Tab 4: Deep-dive molecule inspector and test set highlights
 with tab4:
     if show_tab4:
@@ -1518,11 +1586,439 @@ with tab4:
 
             with sum_c3:
                 with st.container(border=True):
-                    st.markdown("**Phase 2 Candidate**")
+                    st.markdown("**Phase 2 Reference Model**")
                     st.markdown(
-                        f"- **Model:** 4-layer GraphSAGE (Sum Pool, 64 hidden).\n"
-                        f"- **Score:** `{test_rmse:.4f}` Test RMSE (Seed `42`).\n"
+                        f"- **Model:** 3-layer ResGatedGraphConv (Sum Pool, dim=32).\n"
+                        f"- **Score:** `{test_rmse:.4f}` Test RMSE (Scaffold Split, 902/113/113).\n"
                         f"- **Next:** Graph XAI fidelity & RDKit atom overlays."
                     )
         else:
-            st.warning("`molecule_predictions.csv` not found. Run `model_training.py` first.")
+            st.warning("`molecule_predictions.csv` not found. Run `Model_Training.py` first.")
+
+
+# Tab 5: Task 2 - Shapley Value Sampling Explanations & Fidelity Evaluation
+# Tab 5: Task 2 - Shapley Value Sampling Explanations & Fidelity Evaluation
+with tab5:
+    if show_tab5:
+        if task2_df is not None and not task2_df.empty:
+            # Dataset split selector (defaults to Test for Task 2 evaluation)
+            hdr_c1, hdr_c2 = st.columns([3.0, 1.0])
+            with hdr_c2:
+                has_split_col = "Split" in task2_df.columns
+                split_opts = ["Test", "Validation", "Train", "All Splits"] if has_split_col else ["Test"]
+                t5_split = st.selectbox(
+                    "Dataset Split:",
+                    options=split_opts,
+                    index=0,
+                    key="tab5_split_select",
+                )
+
+            if has_split_col and t5_split != "All Splits":
+                t5_df = task2_df[task2_df["Split"] == t5_split].copy()
+            else:
+                t5_df = task2_df.copy()
+            task2_df = t5_df
+
+            with hdr_c1:
+                st.caption(
+                    f"Method: **Captum Shapley Value Sampling** (`n_samples=25`, atom-level grouping of 11 features, "
+                    f"all-zero node baseline, fixed bonds) | Fidelity: **Top 20% atoms** (min 1) vs. 10 equal-size random masks | "
+                    f"Stability: **3 seeds (42, 43, 44)** across **{len(task2_df):,} {t5_split}** molecules."
+                )
+
+            # 1. Top KPI Row
+            with st.container(border=True):
+                k1, k2, k3, k4, k5 = st.columns(5)
+                mean_fp = float(task2_df["Fidelity_Plus"].mean())
+                mean_rfp = float(task2_df["Rand_Fidelity_Plus"].mean())
+                beat_fp = float((task2_df["Fidelity_Plus_Gain"] > 0).mean() * 100)
+
+                mean_fm = float(task2_df["Fidelity_Minus"].mean())
+                mean_rfm = float(task2_df["Rand_Fidelity_Minus"].mean())
+                beat_fm = float((task2_df["Fidelity_Minus_Gain"] > 0).mean() * 100)
+
+                mean_stab = float(task2_df["Stability_Spearman"].mean())
+                mean_std = float(task2_df["Stability_Std"].mean())
+
+                k1.metric("Mean Fidelity+ (↑)", f"{mean_fp:.4f}", delta=f"+{mean_fp - mean_rfp:.4f} vs Random")
+                k2.metric("Beats Random (Fid+)", f"{beat_fp:.1f}%", delta=f"Random: {mean_rfp:.4f}", delta_color="off")
+                k3.metric(
+                    "Mean Fidelity- (↓)",
+                    f"{mean_fm:.4f}",
+                    delta=f"{mean_fm - mean_rfm:+.4f} vs Random",
+                    delta_color="inverse",
+                )
+                k4.metric("Beats Random (Fid-)", f"{beat_fm:.1f}%", delta=f"Random: {mean_rfm:.4f}", delta_color="off")
+                k5.metric("Run Stability (ρ)", f"{mean_stab:.4f}", delta=f"Mean Std: {mean_std:.4f}", delta_color="off")
+
+            # 2. Global Evaluation Row: Fidelity vs Random + Fidelity vs Prediction Error
+            t5_row1_c1, t5_row1_c2 = st.columns(2, gap="medium")
+
+            with t5_row1_c1:
+                with st.container(border=True):
+                    st.markdown("**A. Regression Fidelity: Shapley vs. Equal-Size Random Masks**")
+                    st.caption("Fidelity+ (higher = better removal impact) | Fidelity− (lower = better retention).")
+
+                    fid_long = pd.concat([
+                        pd.DataFrame({
+                            "Metric": "Fidelity+ (Remove Top 20%)",
+                            "Method": "Shapley",
+                            "Prediction Change (log S)": task2_df["Fidelity_Plus"],
+                            "Compound ID": task2_df["Compound ID"],
+                        }),
+                        pd.DataFrame({
+                            "Metric": "Fidelity+ (Remove Top 20%)",
+                            "Method": "Random Baseline",
+                            "Prediction Change (log S)": task2_df["Rand_Fidelity_Plus"],
+                            "Compound ID": task2_df["Compound ID"],
+                        }),
+                        pd.DataFrame({
+                            "Metric": "Fidelity- (Keep Top 20%)",
+                            "Method": "Shapley",
+                            "Prediction Change (log S)": task2_df["Fidelity_Minus"],
+                            "Compound ID": task2_df["Compound ID"],
+                        }),
+                        pd.DataFrame({
+                            "Metric": "Fidelity- (Keep Top 20%)",
+                            "Method": "Random Baseline",
+                            "Prediction Change (log S)": task2_df["Rand_Fidelity_Minus"],
+                            "Compound ID": task2_df["Compound ID"],
+                        }),
+                    ], ignore_index=True)
+
+                    fig_fid_cmp = px.box(
+                        fid_long,
+                        x="Metric",
+                        y="Prediction Change (log S)",
+                        color="Method",
+                        color_discrete_map={"Shapley": "#10b981", "Random Baseline": "#64748b"},
+                        points="outliers",
+                        hover_name="Compound ID",
+                        template="plotly_white",
+                    )
+                    fig_fid_cmp.update_layout(
+                        height=300,
+                        margin=dict(l=12, r=12, t=28, b=28),
+                        paper_bgcolor="rgba(0, 0, 0, 0)",
+                        plot_bgcolor="rgba(0, 0, 0, 0)",
+                        xaxis_title="",
+                        yaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                        legend=dict(
+                            title="",
+                            orientation="h",
+                            yanchor="bottom",
+                            y=1.02,
+                            xanchor="right",
+                            x=1,
+                        ),
+                    )
+                    st.plotly_chart(fig_fid_cmp, use_container_width=True, config={"displayModeBar": False})
+
+            with t5_row1_c2:
+                with st.container(border=True):
+                    err_hdr1, err_hdr2 = st.columns([1.4, 1.1])
+                    with err_hdr1:
+                        st.markdown("**B. Explanation Quality vs. Prediction Error**")
+                    with err_hdr2:
+                        y_eval_metric = st.selectbox(
+                            "Y-Axis Metric",
+                            [
+                                "Fidelity_Plus_Gain",
+                                "Fidelity_Plus",
+                                "Fidelity_Minus",
+                                "Fidelity_Minus_Gain",
+                                "Stability_Spearman",
+                            ],
+                            index=0,
+                            label_visibility="collapsed",
+                            key="tab5_err_metric",
+                        )
+
+                    plot_t5 = task2_df.copy()
+                    plot_t5["Error Regime"] = pd.cut(
+                        plot_t5["Absolute_Error"],
+                        bins=[-np.inf, 0.5, 1.5, np.inf],
+                        labels=["Accurate (≤0.5)", "Moderate (0.5–1.5)", "Inaccurate (>1.5)"],
+                    )
+                    corr_val = float(plot_t5["Absolute_Error"].corr(plot_t5[y_eval_metric], method="spearman"))
+                    st.caption(
+                        f"Click any point to inspect its atom attributions below | "
+                        f"Spearman ρ (`|Error|` vs `{y_eval_metric}`): **{corr_val:+.3f}**"
+                    )
+
+                    fig_err_fid = px.scatter(
+                        plot_t5,
+                        x="Absolute_Error",
+                        y=y_eval_metric,
+                        color="Error Regime",
+                        color_discrete_map={
+                            "Accurate (≤0.5)": "#10b981",
+                            "Moderate (0.5–1.5)": "#f59e0b",
+                            "Inaccurate (>1.5)": "#ef4444",
+                        },
+                        hover_name="Compound ID",
+                        hover_data={
+                            "Measured_logS": ":.3f",
+                            "Predicted_logS": ":.3f",
+                            "Num_Atoms": True,
+                            "Molecule_Index": False,
+                        },
+                        custom_data=["Molecule_Index"],
+                        opacity=0.82,
+                        template="plotly_white",
+                    )
+                    fig_err_fid.update_layout(
+                        height=280,
+                        margin=dict(l=12, r=12, t=24, b=28),
+                        paper_bgcolor="rgba(0, 0, 0, 0)",
+                        plot_bgcolor="rgba(0, 0, 0, 0)",
+                        xaxis_title="Model |Error| (log S)",
+                        yaxis_title=y_eval_metric.replace("_", " "),
+                        xaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                        yaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                        legend=dict(
+                            title="",
+                            orientation="h",
+                            yanchor="bottom",
+                            y=1.02,
+                            xanchor="right",
+                            x=1,
+                            font=dict(size=10.5),
+                        ),
+                    )
+                    t5_scatter_ev = st.plotly_chart(
+                        fig_err_fid,
+                        use_container_width=True,
+                        on_select="rerun",
+                        selection_mode="points",
+                        key="tab5_err_scatter",
+                        config={"displayModeBar": False},
+                    )
+                    clicked_t5_idx = extract_clicked_mol_index(t5_scatter_ev)
+                    if clicked_t5_idx is not None and clicked_t5_idx != st.session_state.get("tab5_last_clicked_idx"):
+                        st.session_state["tab5_last_clicked_idx"] = clicked_t5_idx
+                        st.session_state["tab5_pending_mol_idx"] = clicked_t5_idx
+                        st.rerun()
+
+            # 3. Accurate vs. Inaccurate Regime Comparison Table
+            with st.container(border=True):
+                st.markdown("**C. Explanation Quality Across Prediction Accuracy Regimes**")
+                regime_summary = (
+                    plot_t5.groupby("Error Regime", observed=False)
+                    .agg(
+                        Molecules=("Compound ID", "count"),
+                        Mean_Abs_Err=("Absolute_Error", "mean"),
+                        Mean_Fid_Plus=("Fidelity_Plus", "mean"),
+                        Mean_Fid_Plus_Gain=("Fidelity_Plus_Gain", "mean"),
+                        Mean_Fid_Minus=("Fidelity_Minus", "mean"),
+                        Mean_Stability=("Stability_Spearman", "mean"),
+                    )
+                    .reset_index()
+                    .rename(columns={
+                        "Mean_Abs_Err": "Mean |Error|",
+                        "Mean_Fid_Plus": "Mean Fidelity+",
+                        "Mean_Fid_Plus_Gain": "Mean Fid+ Gain",
+                        "Mean_Fid_Minus": "Mean Fidelity-",
+                        "Mean_Stability": "Mean Stability (ρ)",
+                    })
+                )
+                for col in ["Mean |Error|", "Mean Fidelity+", "Mean Fid+ Gain", "Mean Fidelity-", "Mean Stability (ρ)"]:
+                    regime_summary[col] = regime_summary[col].round(4)
+                st.dataframe(regime_summary, use_container_width=True, hide_index=True, height=144)
+
+            # 4. Interactive Molecule Explanation Inspector
+            pending_t5 = st.session_state.pop("tab5_pending_mol_idx", None)
+            if pending_t5 is not None:
+                m_rows = task2_df[task2_df["Molecule_Index"] == pending_t5]
+                if not m_rows.empty:
+                    r0 = m_rows.iloc[0]
+                    st.session_state["tab5_preset"] = "All Filtered Molecules"
+                    st.session_state["tab5_mol_select"] = (
+                        f"{r0['Compound ID']} | |Err| {r0['Absolute_Error']:.2f} | "
+                        f"Fid+Gain {r0['Fidelity_Plus_Gain']:+.2f}"
+                    )
+
+            with st.container(border=True):
+                st.markdown("##### Interactive Atom-Level Shapley Inspector")
+                c_pre, c_sel = st.columns([1.1, 2.0])
+                with c_pre:
+                    t5_preset = st.selectbox(
+                        "Filter Preset:",
+                        [
+                            "Strongest Fidelity+ Gain (Top 15)",
+                            "Weakest Fidelity+ Gain (Bottom 15)",
+                            "Top 15 Worst Model Predictions",
+                            "Top 15 Most Accurate Predictions",
+                            "Lowest Stability (Bottom 15)",
+                            "All Filtered Molecules",
+                        ],
+                        index=0,
+                        key="tab5_preset",
+                    )
+
+                if t5_preset == "Strongest Fidelity+ Gain (Top 15)":
+                    t5_sub = task2_df.sort_values("Fidelity_Plus_Gain", ascending=False).head(15)
+                elif t5_preset == "Weakest Fidelity+ Gain (Bottom 15)":
+                    t5_sub = task2_df.sort_values("Fidelity_Plus_Gain", ascending=True).head(15)
+                elif t5_preset == "Top 15 Worst Model Predictions":
+                    t5_sub = task2_df.sort_values("Absolute_Error", ascending=False).head(15)
+                elif t5_preset == "Top 15 Most Accurate Predictions":
+                    t5_sub = task2_df.sort_values("Absolute_Error", ascending=True).head(15)
+                elif t5_preset == "Lowest Stability (Bottom 15)":
+                    t5_sub = task2_df.sort_values("Stability_Spearman", ascending=True).head(15)
+                else:
+                    t5_sub = task2_df.sort_values("Fidelity_Plus_Gain", ascending=False)
+
+                t5_sub = t5_sub.copy()
+                t5_sub["Label"] = t5_sub.apply(
+                    lambda r: (
+                        f"{r['Compound ID']} | |Err| {r['Absolute_Error']:.2f} | "
+                        f"Fid+Gain {r['Fidelity_Plus_Gain']:+.2f}"
+                    ),
+                    axis=1,
+                )
+                t5_labels = t5_sub["Label"].tolist()
+                if st.session_state.get("tab5_mol_select") not in t5_labels and t5_labels:
+                    st.session_state["tab5_mol_select"] = t5_labels[0]
+
+                with c_sel:
+                    sel_t5_label = st.selectbox("Select Molecule:", t5_labels, key="tab5_mol_select")
+
+                sel_row = t5_sub[t5_sub["Label"] == sel_t5_label].iloc[0]
+                sel_mol_idx = int(sel_row["Molecule_Index"])
+                attr_entry = task2_attrs.get(str(sel_mol_idx), {}) if task2_attrs else {}
+                atoms_list = attr_entry.get("atoms", [])
+                scores_list = attr_entry.get("scores", [])
+
+                m1, m2, m3, m4, m5, m6 = st.columns(6)
+                m1.metric("Measured", f"{sel_row['Measured_logS']:.3f}")
+                m2.metric("Predicted", f"{sel_row['Predicted_logS']:.3f}")
+                m3.metric("Signed Err", f"{sel_row['Error (Pred - Actual)']:+.3f}")
+                m4.metric("Fidelity+ (↑)", f"{sel_row['Fidelity_Plus']:.3f}", delta=f"Rand {sel_row['Rand_Fidelity_Plus']:.3f}", delta_color="off")
+                m5.metric("Fidelity- (↓)", f"{sel_row['Fidelity_Minus']:.3f}", delta=f"Rand {sel_row['Rand_Fidelity_Minus']:.3f}", delta_color="off")
+                m6.metric("Stability (ρ)", f"{sel_row['Stability_Spearman']:.3f}")
+
+                vis_c1, vis_c2 = st.columns([1.05, 1.2], gap="medium")
+                with vis_c1:
+                    st.markdown("**2D Structure with Signed Shapley Overlay**")
+                    st.caption("Blue = pushes predicted log S higher (+) | Red = pushes predicted log S lower (−).")
+                    if scores_list:
+                        img_attr = render_mol_shapley_image(sel_row["smiles"], scores_list, size=(420, 260))
+                        if img_attr is not None:
+                            st.image(img_attr, caption=f"{sel_row['Compound ID']} ({sel_row['Num_Atoms']} atoms, Top-{sel_row['TopK_Atoms']} masked)", use_container_width=True)
+                    else:
+                        st.info("Atom attribution scores unavailable for this molecule.")
+                    st.caption(
+                        f"**Additivity Check:** Baseline (`{sel_row['Baseline_Pred']:.3f}`) + "
+                        f"Σ Atom Shapley (`{sel_row['Sum_Atom_Scores']:+.3f}`) = "
+                        f"`{sel_row['Baseline_Pred'] + sel_row['Sum_Atom_Scores']:.3f}` "
+                        f"(Model Pred: `{sel_row['Predicted_logS']:.3f}`)"
+                    )
+
+                with vis_c2:
+                    st.markdown("**Top Atom Attributions (Signed Shapley Values)**")
+                    if atoms_list and scores_list:
+                        atom_df = pd.DataFrame({
+                            "Atom": [f"#{i} ({sym})" for i, sym in enumerate(atoms_list)],
+                            "Shapley": scores_list,
+                            "Abs_Shapley": np.abs(scores_list),
+                        }).sort_values("Abs_Shapley", ascending=False).head(14).iloc[::-1]
+
+                        atom_df["Direction"] = np.where(atom_df["Shapley"] >= 0, "Increases log S (+)", "Decreases log S (−)")
+                        fig_atom = px.bar(
+                            atom_df,
+                            x="Shapley",
+                            y="Atom",
+                            orientation="h",
+                            color="Direction",
+                            color_discrete_map={
+                                "Increases log S (+)": "#3b82f6",
+                                "Decreases log S (−)": "#ef4444",
+                            },
+                            text_auto=".3f",
+                            template="plotly_white",
+                        )
+                        fig_atom.update_traces(textposition="outside", cliponaxis=False)
+                        fig_atom.add_vline(x=0, line_color="#94a3b8", line_width=1)
+                        fig_atom.update_layout(
+                            height=300,
+                            margin=dict(l=8, r=28, t=28, b=24),
+                            paper_bgcolor="rgba(0, 0, 0, 0)",
+                            plot_bgcolor="rgba(0, 0, 0, 0)",
+                            xaxis_title="Atom Shapley Value (log S)",
+                            yaxis_title="",
+                            xaxis=dict(gridcolor="rgba(148, 163, 184, 0.14)"),
+                            legend=dict(
+                                title="",
+                                orientation="h",
+                                yanchor="bottom",
+                                y=1.02,
+                                xanchor="right",
+                                x=1,
+                            ),
+                        )
+                        st.plotly_chart(fig_atom, use_container_width=True, config={"displayModeBar": False})
+
+            # 5. Clickable Stronger vs. Weaker Explanation Highlights
+            t5_cols = [
+                "Compound ID", "Measured_logS", "Predicted_logS", "Absolute_Error",
+                "Num_Atoms", "Fidelity_Plus", "Rand_Fidelity_Plus", "Fidelity_Plus_Gain",
+                "Fidelity_Minus", "Stability_Spearman",
+            ]
+            t5_rename = {
+                "Measured_logS": "Measured",
+                "Predicted_logS": "Predicted",
+                "Absolute_Error": "|Error|",
+                "Num_Atoms": "Atoms",
+                "Fidelity_Plus": "Fid+",
+                "Rand_Fidelity_Plus": "Rand Fid+",
+                "Fidelity_Plus_Gain": "Fid+ Gain",
+                "Fidelity_Minus": "Fid-",
+                "Stability_Spearman": "Stability ρ",
+            }
+            with st.container(border=True):
+                st.markdown("**Stronger vs. Weaker Explanation Examples** *(click any row to inspect above)*")
+                hl_t1, hl_t2 = st.tabs([
+                    "Top 5 Strongest Explanations (Highest Fid+ Gain)",
+                    "Top 5 Weakest Explanations (Lowest Fid+ Gain)",
+                ])
+
+                def _handle_t5_click(ev_obj, src_df, state_key):
+                    sel = getattr(ev_obj, "selection", None)
+                    rows = getattr(sel, "rows", None) if sel is not None else None
+                    if not rows:
+                        st.session_state[state_key] = None
+                        return
+                    chosen_idx = int(src_df.iloc[rows[0]]["Molecule_Index"])
+                    if chosen_idx != st.session_state.get(state_key) and chosen_idx != sel_mol_idx:
+                        st.session_state[state_key] = chosen_idx
+                        st.session_state["tab5_pending_mol_idx"] = chosen_idx
+                        st.rerun()
+
+                with hl_t1:
+                    strong5 = task2_df.sort_values("Fidelity_Plus_Gain", ascending=False).head(5).reset_index(drop=True)
+                    ev_s5 = st.dataframe(
+                        strong5[t5_cols].rename(columns=t5_rename),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=212,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key="tab5_tbl_strong",
+                    )
+                    _handle_t5_click(ev_s5, strong5, "tab5_last_strong")
+
+                with hl_t2:
+                    weak5 = task2_df.sort_values("Fidelity_Plus_Gain", ascending=True).head(5).reset_index(drop=True)
+                    ev_w5 = st.dataframe(
+                        weak5[t5_cols].rename(columns=t5_rename),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=212,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key="tab5_tbl_weak",
+                    )
+                    _handle_t5_click(ev_w5, weak5, "tab5_last_weak")
+        else:
+            st.warning("`task2_shapley_eval.csv` not found. Run `python task2_explanations.py` first.")
