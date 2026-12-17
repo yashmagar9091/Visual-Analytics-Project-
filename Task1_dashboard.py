@@ -1626,39 +1626,31 @@ with tab4:
             st.warning("`molecule_predictions.csv` not found. Run `Model_Training.py` first.")
 
 
+
 # Tab 5: Task 2 - Shapley Value Sampling Explanations & Fidelity Evaluation
 # Tab 5: Task 2 - Shapley Value Sampling Explanations & Fidelity Evaluation
 with tab5:
     if show_tab5:
         if task2_df is not None and not task2_df.empty:
-            # Dataset split selector (defaults to Test for Task 2 evaluation)
-            hdr_c1, hdr_c2 = st.columns([3.0, 1.0])
-            with hdr_c2:
-                has_split_col = "Split" in task2_df.columns
-                split_opts = ["Test", "Validation", "Train", "All Splits"] if has_split_col else ["Test"]
-                t5_split = st.selectbox(
-                    "Dataset Split:",
-                    options=split_opts,
-                    index=0,
-                    key="tab5_split_select",
-                )
-
-            if has_split_col and t5_split != "All Splits":
-                t5_df = task2_df[task2_df["Split"] == t5_split].copy()
-            else:
-                t5_df = task2_df.copy()
-            task2_df = t5_df
-
-            with hdr_c1:
-                st.caption(
-                    f"Method: **Captum Shapley Value Sampling** (`n_samples=25`, atom-level grouping of 11 features, "
-                    f"all-zero node baseline, fixed bonds) | Fidelity: **Top 20% atoms** (min 1) vs. 10 equal-size random masks | "
-                    f"Stability: **3 seeds (42, 43, 44)** across **{len(task2_df):,} {t5_split}** molecules."
-                )
-
-            # 1. Top KPI Row
+            # 1. Combined Dataset Split Selector + 3-Card KPI Row
             with st.container(border=True):
-                k1, k2, k3, k4, k5 = st.columns(5)
+                c_split, k1, k2, k3 = st.columns([1.0, 1.2, 1.2, 1.0], vertical_alignment="center")
+                with c_split:
+                    has_split_col = "Split" in task2_df.columns
+                    split_opts = ["Test", "Validation", "Train", "All Splits"] if has_split_col else ["Test"]
+                    t5_split = st.selectbox(
+                        "Dataset Split:",
+                        options=split_opts,
+                        index=0,
+                        key="tab5_split_select",
+                    )
+
+                if has_split_col and t5_split != "All Splits":
+                    t5_df = task2_df[task2_df["Split"] == t5_split].copy()
+                else:
+                    t5_df = task2_df.copy()
+                task2_df = t5_df
+
                 mean_fp = float(task2_df["Fidelity_Plus"].mean())
                 mean_rfp = float(task2_df["Rand_Fidelity_Plus"].mean())
                 beat_fp = float((task2_df["Fidelity_Plus_Gain"] > 0).mean() * 100)
@@ -1670,16 +1662,29 @@ with tab5:
                 mean_stab = float(task2_df["Stability_Spearman"].mean())
                 mean_std = float(task2_df["Stability_Std"].mean())
 
-                k1.metric("Mean Fidelity+ (↑)", f"{mean_fp:.4f}", delta=f"+{mean_fp - mean_rfp:.4f} vs Random")
-                k2.metric("Beats Random (Fid+)", f"{beat_fp:.1f}%", delta=f"Random: {mean_rfp:.4f}", delta_color="off")
-                k3.metric(
+                k1.metric(
+                    "Mean Fidelity+ (↑)",
+                    f"{mean_fp:.4f}",
+                    delta=f"+{mean_fp - mean_rfp:.4f} vs Random ({beat_fp:.1f}% win)",
+                )
+                k2.metric(
                     "Mean Fidelity- (↓)",
                     f"{mean_fm:.4f}",
-                    delta=f"{mean_fm - mean_rfm:+.4f} vs Random",
+                    delta=f"{mean_fm - mean_rfm:+.4f} vs Random ({beat_fm:.1f}% win)",
                     delta_color="inverse",
                 )
-                k4.metric("Beats Random (Fid-)", f"{beat_fm:.1f}%", delta=f"Random: {mean_rfm:.4f}", delta_color="off")
-                k5.metric("Run Stability (ρ)", f"{mean_stab:.4f}", delta=f"Mean Std: {mean_std:.4f}", delta_color="off")
+                k3.metric(
+                    "Run Stability (ρ)",
+                    f"{mean_stab:.4f}",
+                    delta=f"Mean Std: {mean_std:.4f}",
+                    delta_color="off",
+                )
+
+            st.caption(
+                f"Method: **Captum Shapley Value Sampling** (`n_samples=25`, atom-level grouping of 11 features, "
+                f"all-zero node baseline, fixed bonds) | Fidelity: **Top 20% atoms** (min 1) vs. 10 equal-size random masks | "
+                f"Stability: **3 seeds (42, 43, 44)** across **{len(task2_df):,} {t5_split}** molecules."
+            )
 
             # 2. Global Evaluation Row: Fidelity vs Random + Fidelity vs Prediction Error
             t5_row1_c1, t5_row1_c2 = st.columns(2, gap="medium")
@@ -1753,10 +1758,8 @@ with tab5:
                         y_eval_metric = st.selectbox(
                             "Y-Axis Metric",
                             [
-                                "Fidelity_Plus_Gain",
                                 "Fidelity_Plus",
                                 "Fidelity_Minus",
-                                "Fidelity_Minus_Gain",
                                 "Stability_Spearman",
                             ],
                             index=0,
@@ -1772,7 +1775,6 @@ with tab5:
                     )
                     corr_val = float(plot_t5["Absolute_Error"].corr(plot_t5[y_eval_metric], method="spearman"))
                     st.caption(
-                        f"Click any point to inspect its atom attributions below | "
                         f"Spearman ρ (`|Error|` vs `{y_eval_metric}`): **{corr_val:+.3f}**"
                     )
 
